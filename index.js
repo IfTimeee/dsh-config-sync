@@ -9,7 +9,8 @@ export const name = 'dsh-config-sync'
 export const inject = ['tools']
 
 const SCHEMA = 1
-const USER_AGENT = 'dsh-config-sync/0.3.2'
+const VERSION = '0.3.3'
+const USER_AGENT = `dsh-config-sync/${VERSION}`
 const OPEN_UI_TIMER_MS = 800
 const DEFAULT_ROWS = ['llm-pi-ai', 'dsh-llm-openai-completions', 'agent-preset-registry']
 const SKIP_DIRS = new Set(['node_modules', '.git', '.pnpm', 'dist-cache'])
@@ -794,6 +795,7 @@ export function apply(ctx, rawConfig) {
       const lines = []
       const state = await ensureDevice(await readState())
       lines.push(`设备 ID：${state.deviceId}`)
+      lines.push(`插件版本：${VERSION}（Host 半；设置页显示的 Host 版本与它不同，说明 dsh 没重启）`)
       lines.push(`WebDAV：${active.baseUrl || '（未配置）'} → ${active.rootPath}${active.username ? `（用户 ${active.username}）` : '（匿名）'}`)
       const credentials = ctx.get('credentials')
       const password = credentials ? await credentials.describe(active.passwordRef).catch(() => null) : null
@@ -1205,6 +1207,7 @@ export function apply(ctx, rawConfig) {
                 ok: true,
                 inventory: {
                   deviceId: state.deviceId,
+                  hostVersion: VERSION,
                   local,
                   uploaded,
                   remoteBundles,

@@ -14,6 +14,10 @@ window.__ModuleLoader__.load({
 
     const NS = 'dsh-config-sync'
     const BRIDGE = '/config-sync'
+    // Must move together with the Host half: a browser refresh reloads this
+    // file while the Host code keeps running until dsh restarts, and the two
+    // versions can disagree about what the bridge answers.
+    const CLIENT_VERSION = '0.3.3'
 
     const DICT = {
       zh: {
@@ -73,6 +77,8 @@ window.__ModuleLoader__.load({
         confirmApply: '确认应用',
         cancel: '取消',
         remoteListError: '远端清单读取失败：',
+        hostStale:
+          'Host 端插件版本与页面不一致，Host 还没加载新代码：重启 dsh（桌面端重启应用，服务器重启 dsh web），只刷新页面不会生效。',
       },
       en: {
         navLabel: 'Config sync',
@@ -131,6 +137,8 @@ window.__ModuleLoader__.load({
         confirmApply: 'Apply now',
         cancel: 'Cancel',
         remoteListError: 'Reading the remote listing failed: ',
+        hostStale:
+          'The Host half runs a different plugin version than this page: restart dsh (the app on desktop, dsh web on a server). Refreshing the page alone does not reload Host code.',
       },
     }
 
@@ -477,6 +485,8 @@ window.__ModuleLoader__.load({
           // in this device's own inventory until it is installed.
           const remoteLocal = Array.isArray(inventory.remoteLocal) ? inventory.remoteLocal : []
           const applyChosen = remoteLocal.filter((item) => item.archive === true && applySelected[item.name] !== false)
+          const hostVersion = typeof inventory.hostVersion === 'string' ? inventory.hostVersion : null
+          const hostStale = hostVersion !== CLIENT_VERSION
           const keysOn = form.includeSecrets
           const blocked = busy || (keysOn && !confirmed)
 
@@ -652,6 +662,13 @@ window.__ModuleLoader__.load({
                 h('button', { style: styles.button, disabled: busy, onClick: () => void loadInventory() }, t('refresh')),
               ),
               h('div', { style: styles.note, marginTop: '8px' }, t('localHint')),
+              hostStale
+                ? h(
+                    'div',
+                    { style: styles.error },
+                    `${t('hostStale')}（Host ${hostVersion ?? '未知'} / 页面 ${CLIENT_VERSION}）`,
+                  )
+                : null,
               h('div', { style: styles.group }, t('localGroup')),
               localItems.length === 0
                 ? h('div', { style: styles.note }, t('localEmpty'))
@@ -748,7 +765,7 @@ window.__ModuleLoader__.load({
                   { style: styles.meta },
                   `${t('revision')} ${descriptor.revision} · ${keysOn ? t('keysOn') : t('keysOff')} · ${
                     form.baseUrl || t('empty')
-                  }`,
+                  } · Host ${hostVersion ?? '?'} / 页面 ${CLIENT_VERSION}`,
                 )
               : null,
             h('div', { style: styles.note }, t('credentials')),
