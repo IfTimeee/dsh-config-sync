@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
     // Must move together with the Host half: a browser refresh reloads this
     // file while the Host code keeps running until dsh restarts, and the two
     // versions can disagree about what the bridge answers.
-    const CLIENT_VERSION = '0.3.4'
+    const CLIENT_VERSION = '0.4.0'
 
     const DICT = {
       zh: {
@@ -52,7 +52,15 @@ window.__ModuleLoader__.load({
         saveFirst: '先保存连接，再执行同步。',
         localTitle: '本地插件内容',
         localHint:
-          '分两个方向。「本机」：这些插件以本地路径安装，文件不会自动上传，勾选后本次推送才会把它们的文件打包上传；取消勾选不会删除远端已有的包内容。「远端」：别的设备上传过的本地插件，勾选后点「应用到本机」才会从远端装到这台机器（默认勾选）。',
+          '两个方向互不影响：上面「本机」勾的是本次推送要上传的文件，下面「远端」勾的是应用到本机时要安装的插件。',
+        connectionSection: '连接',
+        syncSection: '同步',
+        previewFirst: '先点「预览远端」看清会改哪些配置，之后「应用到本机」才会启用。',
+        previewReady: '预览已就绪，生成于',
+        unsaved: '有未保存的改动',
+        collapse: '收起',
+        expand: '展开',
+        collapsedHint: '已收起：本机没有可推送的本地插件，远端也没有可安装的归档。',
         localEmpty: '本机没有以本地路径安装的插件。',
         localGroup: '本机（推送方向）',
         remoteGroup: '远端快照里的本地插件（应用方向）',
@@ -112,7 +120,15 @@ window.__ModuleLoader__.load({
         saveFirst: 'Save the connection before syncing.',
         localTitle: 'Local-path plugins',
         localHint:
-          'Two directions. "This device": these plugins are installed from a local path and their files are never uploaded by default — tick one to include it in the next push (unticking does not delete archives already on the remote). "Remote": local plugins another device uploaded; tick one and press Apply locally to install it here (ticked by default).',
+          'Two independent directions: the group above picks files to upload with the next push, the group below picks plugins to install when applying.',
+        connectionSection: 'Connection',
+        syncSection: 'Sync',
+        previewFirst: 'Preview the remote first; Apply locally stays disabled until a plan has been read.',
+        previewReady: 'Preview ready, generated at',
+        unsaved: 'Unsaved changes',
+        collapse: 'Collapse',
+        expand: 'Expand',
+        collapsedHint: 'Collapsed: nothing to upload here and no installable archive on the remote.',
         localEmpty: 'This device has no local-path plugins.',
         localGroup: 'This device (push direction)',
         remoteGroup: 'Local-path plugins in the remote snapshot (apply direction)',
@@ -252,6 +268,22 @@ window.__ModuleLoader__.load({
         cursor: 'pointer',
       },
       check: { display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '13px', marginTop: '10px' },
+      checkInline: { display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '13px', marginTop: '2px' },
+      panel: {
+        border: '1px solid var(--dsw-alias-border-l1)',
+        borderRadius: '10px',
+        padding: '14px 16px',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        marginTop: '14px',
+      },
+      cardTitle: { fontSize: '13px', fontWeight: 600, marginBottom: '12px' },
+      grid2: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' },
+      foot: {
+        fontSize: '11px',
+        color: 'var(--dsw-alias-label-secondary)',
+        marginTop: '14px',
+        lineHeight: 1.6,
+      },
       card: {
         border: '1px solid var(--dsw-alias-border-l1)',
         borderRadius: '10px',
@@ -322,6 +354,8 @@ window.__ModuleLoader__.load({
           const [selected, setSelected] = React.useState({})
           const [applySelected, setApplySelected] = React.useState({})
           const [pending, setPending] = React.useState(null)
+          const [previewAt, setPreviewAt] = React.useState(null)
+          const [localOpen, setLocalOpen] = React.useState(null)
           const [form, setForm] = React.useState({
             baseUrl: '',
             username: '',
@@ -428,6 +462,8 @@ window.__ModuleLoader__.load({
               'settings.mutate',
             )
             setDirty(false)
+            // A saved endpoint or key switch makes any earlier preview stale.
+            setPreviewAt(null)
             void loadInventory()
           }, [form, loadInventory, t])
 
@@ -453,6 +489,7 @@ window.__ModuleLoader__.load({
           const finish = React.useCallback(() => {
             setPending(null)
             setSelected({})
+            setPreviewAt(null)
             void loadInventory()
             void loadStatus()
           }, [loadInventory, loadStatus])
@@ -487,12 +524,26 @@ window.__ModuleLoader__.load({
           const applyChosen = remoteLocal.filter((item) => item.archive === true && applySelected[item.name] !== false)
           const hostVersion = typeof inventory.hostVersion === 'string' ? inventory.hostVersion : null
           const hostStale = hostVersion !== CLIENT_VERSION
+          // Collapsed until there is something to tick, so a fresh device does
+          // not open on two empty lists.
+          const showLocal =
+            localOpen === null ? localItems.length > 0 || remoteLocal.length > 0 : localOpen
           const keysOn = form.includeSecrets
           const blocked = busy || (keysOn && !confirmed)
 
           const startPush = () => setPending('push')
 
-          const startApply = () => setPending('apply')
+          const startApply = () => {
+            // Applying without reading the plan is what the operator must be
+            // spared: the preview is the only place the plan is shown.
+            if (previewAt === null) return
+            setPending('apply')
+          }
+
+          const runPreview = async () => {
+            const ok = await act('pull')
+            if (ok) setPreviewAt(Date.now())
+          }
 
           const toggleLocal = (name) => () =>
             setSelected((current) => ({ ...current, [name]: current[name] !== true }))
@@ -585,83 +636,137 @@ window.__ModuleLoader__.load({
             { style: styles.page },
             h('h2', { style: styles.title }, t('title')),
             h('p', { style: styles.subtitle }, t('subtitle')),
+
+            // ------------------------------------------------------------ 连接
             h(
               'div',
-              { style: styles.field },
-              h('label', { style: styles.label }, t('endpoint')),
-              h('input', {
-                style: styles.input,
-                value: form.baseUrl,
-                placeholder: 'https://webdav.example.com',
-                onChange: setField('baseUrl'),
-              }),
-            ),
-            h(
-              'div',
-              { style: styles.field },
-              h('label', { style: styles.label }, t('username')),
-              h('input', { style: styles.input, value: form.username, onChange: setField('username') }),
-            ),
-            h(
-              'div',
-              { style: styles.field },
-              h('label', { style: styles.label }, t('rootPath')),
-              h('input', {
-                style: styles.input,
-                value: form.rootPath,
-                placeholder: '/dsh-config-sync',
-                onChange: setField('rootPath'),
-              }),
-            ),
-            h(
-              'div',
-              { style: styles.field },
-              h('label', { style: styles.label }, t('deviceLabel')),
-              h('input', { style: styles.input, value: form.deviceLabel, onChange: setField('deviceLabel') }),
-            ),
-            h(
-              'label',
-              { style: styles.check },
-              h('input', { type: 'checkbox', checked: form.includeSecrets, onChange: setField('includeSecrets') }),
+              { style: styles.panel },
+              h('div', { style: styles.cardTitle }, t('connectionSection')),
               h(
-                'span',
-                null,
-                h('strong', null, t('includeSecrets')),
-                h('div', { style: styles.hint }, t('includeSecretsHint')),
+                'div',
+                { style: styles.field },
+                h('label', { style: styles.label }, t('endpoint')),
+                h('input', {
+                  style: styles.input,
+                  value: form.baseUrl,
+                  placeholder: 'https://webdav.example.com',
+                  onChange: setField('baseUrl'),
+                }),
+              ),
+              h(
+                'div',
+                { style: styles.grid2 },
+                h(
+                  'div',
+                  { style: styles.field },
+                  h('label', { style: styles.label }, t('username')),
+                  h('input', { style: styles.input, value: form.username, onChange: setField('username') }),
+                ),
+                h(
+                  'div',
+                  { style: styles.field },
+                  h('label', { style: styles.label }, t('rootPath')),
+                  h('input', {
+                    style: styles.input,
+                    value: form.rootPath,
+                    placeholder: '/dsh-config-sync',
+                    onChange: setField('rootPath'),
+                  }),
+                ),
+              ),
+              h(
+                'div',
+                { style: styles.grid2 },
+                h(
+                  'div',
+                  { style: styles.field },
+                  h('label', { style: styles.label }, t('deviceLabel')),
+                  h('input', { style: styles.input, value: form.deviceLabel, onChange: setField('deviceLabel') }),
+                ),
+                h(
+                  'label',
+                  { style: styles.checkInline },
+                  h('input', { type: 'checkbox', checked: form.includeSecrets, onChange: setField('includeSecrets') }),
+                  h('span', null, t('includeSecrets'), h('div', { style: styles.hint }, t('includeSecretsHint'))),
+                ),
+              ),
+              h(
+                'div',
+                { style: styles.row, marginTop: '4px' },
+                h('button', { style: styles.primary, disabled: busy, onClick: runSave }, busy ? t('busy') : t('save')),
+                h('span', { style: styles.hint }, dirty ? t('unsaved') : t('saved')),
               ),
             ),
-            keysOn
-              ? h(
-                  'label',
-                  { style: styles.check },
-                  h('input', {
-                    type: 'checkbox',
-                    checked: confirmed,
-                    onChange: (event) => setConfirmed(event.target.checked),
-                  }),
-                  h('span', null, t('confirmKeys')),
-                )
-              : null,
+
+            // ------------------------------------------------------------ 同步
             h(
               'div',
-              { style: styles.row },
-              h('button', { style: styles.primary, disabled: busy, onClick: runSave }, busy ? t('busy') : t('save')),
-              h('button', { style: styles.button, disabled: blocked, onClick: startPush }, t('push')),
-              h('button', { style: styles.button, disabled: blocked, onClick: () => act('pull') }, t('pullPreview')),
-              h('button', { style: styles.button, disabled: blocked, onClick: startApply }, t('apply')),
+              { style: styles.panel },
+              h('div', { style: styles.cardTitle }, t('syncSection')),
+              keysOn
+                ? h(
+                    'label',
+                    { style: styles.check },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: confirmed,
+                      onChange: (event) => setConfirmed(event.target.checked),
+                    }),
+                    h('span', null, t('confirmKeys')),
+                  )
+                : null,
+              h(
+                'div',
+                { style: styles.row, marginTop: '4px' },
+                h('button', { style: styles.button, disabled: blocked, onClick: startPush }, t('push')),
+                h(
+                  'button',
+                  { style: styles.button, disabled: blocked, onClick: () => void runPreview() },
+                  t('pullPreview'),
+                ),
+                h(
+                  'button',
+                  {
+                    style: previewAt === null ? styles.button : styles.primary,
+                    disabled: blocked || previewAt === null,
+                    onClick: startApply,
+                  },
+                  t('apply'),
+                ),
+              ),
+              h(
+                'div',
+                { style: styles.hint, marginTop: '10px' },
+                previewAt === null
+                  ? t('previewFirst')
+                  : `${t('previewReady')} ${new Date(previewAt).toLocaleTimeString()}`,
+              ),
+              error ? h('div', { style: styles.error }, error) : null,
+              confirmPanel,
             ),
-            error ? h('div', { style: styles.error }, error) : null,
-            confirmPanel,
             h(
               'div',
-              { style: styles.section },
+              { style: styles.panel },
               h(
                 'div',
                 { style: styles.sectionHead },
-                h('div', null, h('strong', null, t('localTitle')), chosen.length > 0 ? h('span', { style: styles.badge }, `${chosen.length}`) : null),
-                h('button', { style: styles.button, disabled: busy, onClick: () => void loadInventory() }, t('refresh')),
+                h(
+                  'div',
+                  { style: { ...styles.cardTitle, marginBottom: '0' } },
+                  t('localTitle'),
+                  chosen.length > 0 ? h('span', { style: styles.badge }, `${chosen.length}`) : null,
+                ),
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: '8px' } },
+                  h('button', { style: styles.button, disabled: busy, onClick: () => void loadInventory() }, t('refresh')),
+                  h(
+                    'button',
+                    { style: styles.button, onClick: () => setLocalOpen(!showLocal) },
+                    showLocal ? t('collapse') : t('expand'),
+                  ),
+                ),
               ),
-              h('div', { style: styles.note, marginTop: '8px' }, t('localHint')),
               hostStale
                 ? h(
                     'div',
@@ -669,107 +774,113 @@ window.__ModuleLoader__.load({
                     `${t('hostStale')}（Host ${hostVersion ?? '未知'} / 页面 ${CLIENT_VERSION}）`,
                   )
                 : null,
-              h('div', { style: styles.group }, t('localGroup')),
-              localItems.length === 0
-                ? h('div', { style: styles.note }, t('localEmpty'))
-                : h(
-                    'div',
-                    { style: styles.list },
-                    localItems.map((item) =>
-                      h(
-                        'label',
-                        { key: item.name, style: styles.item },
-                        h('input', {
-                          type: 'checkbox',
-                          checked: selected[item.name] === true,
-                          disabled: busy || item.missing === true || item.tooLarge === true,
-                          onChange: toggleLocal(item.name),
-                        }),
-                        h(
-                          'span',
-                          null,
-                          h('span', { style: { fontWeight: 500 } }, item.name),
-                          item.version ? h('span', { style: styles.hint }, ` ${item.version}`) : null,
-                          uploaded.includes(item.name) ? h('span', { style: styles.badge }, t('localUploaded')) : null,
-                          item.missing === true ? h('span', { style: styles.badge }, t('localMissing')) : null,
-                          item.tooLarge === true ? h('span', { style: styles.badge }, t('localTooLarge')) : null,
-                          h(
-                            'div',
-                            { style: styles.hint },
-                            item.missing === true
-                              ? item.dir
-                              : `${item.fileCount} ${t('files')} · ${formatBytes(item.bytes)} · ${item.dir}`,
+              showLocal
+                ? h(
+                    React.Fragment,
+                    null,
+                    h('div', { style: styles.note, marginTop: '10px' }, t('localHint')),
+                    h('div', { style: styles.group }, t('localGroup')),
+                    localItems.length === 0
+                      ? h('div', { style: styles.note }, t('localEmpty'))
+                      : h(
+                          'div',
+                          { style: styles.list },
+                          localItems.map((item) =>
+                            h(
+                              'label',
+                              { key: item.name, style: styles.item },
+                              h('input', {
+                                type: 'checkbox',
+                                checked: selected[item.name] === true,
+                                disabled: busy || item.missing === true || item.tooLarge === true,
+                                onChange: toggleLocal(item.name),
+                              }),
+                              h(
+                                'span',
+                                null,
+                                h('span', { style: { fontWeight: 500 } }, item.name),
+                                item.version ? h('span', { style: styles.hint }, ` ${item.version}`) : null,
+                                uploaded.includes(item.name) ? h('span', { style: styles.badge }, t('localUploaded')) : null,
+                                item.missing === true ? h('span', { style: styles.badge }, t('localMissing')) : null,
+                                item.tooLarge === true ? h('span', { style: styles.badge }, t('localTooLarge')) : null,
+                                h(
+                                  'div',
+                                  { style: styles.hint },
+                                  item.missing === true
+                                    ? item.dir
+                                    : `${item.fileCount} ${t('files')} · ${formatBytes(item.bytes)} · ${item.dir}`,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
-                  ),
-              h('div', { style: styles.group }, t('remoteGroup')),
-              remoteLocal.length === 0
-                ? h('div', { style: styles.note }, t('remoteEmpty'))
-                : h(
-                    'div',
-                    { style: styles.list },
-                    remoteLocal.map((item) =>
-                      h(
-                        'label',
-                        { key: `remote:${item.name}`, style: styles.item },
-                        h('input', {
-                          type: 'checkbox',
-                          checked: item.archive === true && applySelected[item.name] !== false,
-                          disabled: busy || item.archive !== true,
-                          onChange: toggleApplyLocal(item.name),
-                        }),
-                        h(
-                          'span',
-                          null,
-                          h('span', { style: { fontWeight: 500 } }, item.name),
-                          item.version ? h('span', { style: styles.hint }, ` ${item.version}`) : null,
-                          item.archive === true
-                            ? h('span', { style: styles.badge }, t('remoteInstallable'))
-                            : h('span', { style: styles.badge }, t('remoteNoArchive')),
-                          h(
-                            'div',
-                            { style: styles.hint },
-                            [item.deviceId ? `${t('remoteFrom')} ${item.deviceId}` : '', item.createdAt ? new Date(item.createdAt).toLocaleString() : '']
-                              .filter(Boolean)
-                              .join(' · '),
+                    h('div', { style: styles.group }, t('remoteGroup')),
+                    remoteLocal.length === 0
+                      ? h('div', { style: styles.note }, t('remoteEmpty'))
+                      : h(
+                          'div',
+                          { style: styles.list },
+                          remoteLocal.map((item) =>
+                            h(
+                              'label',
+                              { key: `remote:${item.name}`, style: styles.item },
+                              h('input', {
+                                type: 'checkbox',
+                                checked: item.archive === true && applySelected[item.name] !== false,
+                                disabled: busy || item.archive !== true,
+                                onChange: toggleApplyLocal(item.name),
+                              }),
+                              h(
+                                'span',
+                                null,
+                                h('span', { style: { fontWeight: 500 } }, item.name),
+                                item.version ? h('span', { style: styles.hint }, ` ${item.version}`) : null,
+                                item.archive === true
+                                  ? h('span', { style: styles.badge }, t('remoteInstallable'))
+                                  : h('span', { style: styles.badge }, t('remoteNoArchive')),
+                                h(
+                                  'div',
+                                  { style: styles.hint },
+                                  [item.deviceId ? `${t('remoteFrom')} ${item.deviceId}` : '', item.createdAt ? new Date(item.createdAt).toLocaleString() : '']
+                                    .filter(Boolean)
+                                    .join(' · '),
+                                ),
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
-                  ),
-              inventory.remoteError ? h('div', { style: styles.error }, `${t('remoteListError')}${inventory.remoteError}`) : null,
+                    inventory.remoteError
+                      ? h('div', { style: styles.error }, `${t('remoteListError')}${inventory.remoteError}`)
+                      : null,
+                  )
+                : h('div', { style: styles.hint, marginTop: '10px' }, t('collapsedHint')),
             ),
             h(
               'div',
               { style: styles.card },
-              h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, t('status')),
+              h(
+                'div',
+                { style: styles.cardTitle },
+                t('status'),
+                status?.at ? h('span', { style: styles.hint }, ` ${new Date(status.at).toLocaleString()}`) : null,
+              ),
               status
                 ? h(
                     'div',
                     null,
-                    h(
-                      'div',
-                      { style: { color: tone(status.kind) } },
-                      status.kind === 'running' ? t('running') : status.kind === 'idle' ? '' : null,
-                    ),
+                    status.kind === 'running' ? h('div', { style: { color: tone('running') } }, t('running')) : null,
                     h('div', null, String(status.text ?? '')),
-                    status.at ? h('div', { style: styles.meta }, new Date(status.at).toLocaleString()) : null,
                   )
                 : h('div', { style: styles.hint }, t('noStatus')),
             ),
-            descriptor
-              ? h(
-                  'div',
-                  { style: styles.meta },
-                  `${t('revision')} ${descriptor.revision} · ${keysOn ? t('keysOn') : t('keysOff')} · ${
-                    form.baseUrl || t('empty')
-                  } · Host ${hostVersion ?? '?'} / 页面 ${CLIENT_VERSION}`,
-                )
-              : null,
-            h('div', { style: styles.note }, t('credentials')),
-            h('div', { style: styles.note }, t('previewHint')),
+            h(
+              'div',
+              { style: styles.foot },
+              `${descriptor ? `${t('revision')} ${descriptor.revision} · ` : ''}${keysOn ? t('keysOn') : t('keysOff')} · ${
+                form.baseUrl || t('empty')
+              } · Host ${hostVersion ?? '?'} / 页面 ${CLIENT_VERSION}`,
+            ),
+            h('div', { style: styles.foot }, t('credentials')),
           )
         }
 
