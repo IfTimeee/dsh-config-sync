@@ -117,7 +117,7 @@ function changeDetail(change) {
   const parts = []
   if (typeof change?.error?.code === 'string') parts.push(change.error.code)
   if (typeof change?.error?.diagnostic === 'string' && change.error.diagnostic.trim()) {
-    parts.push(change.error.diagnostic.trim())
+    parts.push(change.error.diagnostic.trim().slice(0, 600))
   }
   const pkg = change?.packageResult
   if (pkg) {
@@ -137,7 +137,7 @@ function changeDetail(change) {
   }
   if (Array.isArray(change?.warnings) && change.warnings.length > 0) parts.push(change.warnings.join('；'))
   const text = parts.filter(Boolean).join('：')
-  return text.length > 400 ? `${text.slice(0, 400)}…` : text
+  return text.length > 900 ? `${text.slice(0, 900)}…` : text
 }
 
 /** A failing install is actionable only once the reason names the missing tool. */
