@@ -48,8 +48,14 @@ window.__ModuleLoader__.load({
         saveFirst: '先保存连接，再执行同步。',
         localTitle: '本地插件内容',
         localHint:
-          '这些插件以本地路径安装，文件不会自动上传。勾选后，本次推送才会把它们的文件打包上传到远端；取消勾选不会删除远端已有的包内容。',
+          '分两个方向。「本机」：这些插件以本地路径安装，文件不会自动上传，勾选后本次推送才会把它们的文件打包上传；取消勾选不会删除远端已有的包内容。「远端」：别的设备上传过的本地插件，勾选后点「应用到本机」才会从远端装到这台机器（默认勾选）。',
         localEmpty: '本机没有以本地路径安装的插件。',
+        localGroup: '本机（推送方向）',
+        remoteGroup: '远端快照里的本地插件（应用方向）',
+        remoteEmpty: '远端没有已上传的本地插件包。',
+        remoteInstallable: '应用时可安装',
+        remoteNoArchive: '缺归档',
+        remoteFrom: '来自',
         localUploaded: '远端已有内容',
         localMissing: '目录不存在',
         localTooLarge: '超过大小上限',
@@ -62,6 +68,7 @@ window.__ModuleLoader__.load({
         applyConfirmBody: '应用会改写本机配置行，并可能安装、启用或禁用插件。',
         applyNoLocal: '远端没有已上传的本地插件内容。',
         installLocal: '同时从远端安装本地插件内容',
+        applyLocalList: '将从远端安装这些本地插件内容：',
         confirmPush: '确认上传并推送',
         confirmApply: '确认应用',
         cancel: '取消',
@@ -99,8 +106,14 @@ window.__ModuleLoader__.load({
         saveFirst: 'Save the connection before syncing.',
         localTitle: 'Local-path plugins',
         localHint:
-          'These plugins are installed from a local path and their files are never uploaded by default. Check one to include its files in the next push; unchecking it does not delete archives already on the remote.',
+          'Two directions. "This device": these plugins are installed from a local path and their files are never uploaded by default — tick one to include it in the next push (unticking does not delete archives already on the remote). "Remote": local plugins another device uploaded; tick one and press Apply locally to install it here (ticked by default).',
         localEmpty: 'This device has no local-path plugins.',
+        localGroup: 'This device (push direction)',
+        remoteGroup: 'Local-path plugins in the remote snapshot (apply direction)',
+        remoteEmpty: 'The remote has no uploaded local plugin archives.',
+        remoteInstallable: 'installable on apply',
+        remoteNoArchive: 'archive missing',
+        remoteFrom: 'from',
         localUploaded: 'already on remote',
         localMissing: 'path missing',
         localTooLarge: 'over size limit',
@@ -113,6 +126,7 @@ window.__ModuleLoader__.load({
         applyConfirmBody: 'Applying rewrites local config rows and may install, enable, or disable plugins.',
         applyNoLocal: 'The remote has no uploaded local plugin contents.',
         installLocal: 'Also install local plugin contents from the remote',
+        applyLocalList: 'These local plugin contents will be installed from the remote:',
         confirmPush: 'Upload and push',
         confirmApply: 'Apply now',
         cancel: 'Cancel',
@@ -252,6 +266,13 @@ window.__ModuleLoader__.load({
       section: { marginTop: '26px', paddingTop: '18px', borderTop: '1px solid var(--dsw-alias-border-l1)' },
       sectionHead: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' },
       list: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '10px' },
+      group: {
+        fontSize: '12px',
+        fontWeight: 600,
+        color: 'var(--dsw-alias-label-secondary)',
+        marginTop: '16px',
+        marginBottom: '2px',
+      },
       item: { display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '13px', padding: '4px 0' },
       badge: {
         display: 'inline-block',
@@ -289,10 +310,10 @@ window.__ModuleLoader__.load({
           const [busy, setBusy] = React.useState(false)
           const [dirty, setDirty] = React.useState(false)
           const [confirmed, setConfirmed] = React.useState(false)
-          const [inventory, setInventory] = React.useState({ local: [], uploaded: [], remoteError: '' })
+          const [inventory, setInventory] = React.useState({ local: [], uploaded: [], remoteLocal: [], remoteError: '' })
           const [selected, setSelected] = React.useState({})
+          const [applySelected, setApplySelected] = React.useState({})
           const [pending, setPending] = React.useState(null)
-          const [installLocal, setInstallLocal] = React.useState(false)
           const [form, setForm] = React.useState({
             baseUrl: '',
             username: '',
@@ -351,6 +372,15 @@ window.__ModuleLoader__.load({
                 setSelected((current) => {
                   const kept = {}
                   for (const item of next.local ?? []) if (current[item.name] === true) kept[item.name] = true
+                  return kept
+                })
+                // A remote archive is what the pushing device asked for, so
+                // installing it starts ticked; an untick stays unticked.
+                setApplySelected((current) => {
+                  const kept = {}
+                  for (const item of next.remoteLocal ?? []) {
+                    if (item.archive === true) kept[item.name] = current[item.name] !== false
+                  }
                   return kept
                 })
               }
@@ -415,7 +445,6 @@ window.__ModuleLoader__.load({
           const finish = React.useCallback(() => {
             setPending(null)
             setSelected({})
-            setInstallLocal(false)
             void loadInventory()
             void loadStatus()
           }, [loadInventory, loadStatus])
@@ -444,22 +473,22 @@ window.__ModuleLoader__.load({
           const localItems = Array.isArray(inventory.local) ? inventory.local : []
           const uploaded = Array.isArray(inventory.uploaded) ? inventory.uploaded : []
           const chosen = localItems.filter((item) => selected[item.name] === true && !item.missing && !item.tooLarge)
-          const installable = localItems.filter((item) => uploaded.includes(item.name))
+          // Applying installs what another device uploaded, which exists nowhere
+          // in this device's own inventory until it is installed.
+          const remoteLocal = Array.isArray(inventory.remoteLocal) ? inventory.remoteLocal : []
+          const applyChosen = remoteLocal.filter((item) => item.archive === true && applySelected[item.name] !== false)
           const keysOn = form.includeSecrets
           const blocked = busy || (keysOn && !confirmed)
 
           const startPush = () => setPending('push')
 
-          const startApply = () => {
-            // The pull cannot install these without the flag, and the archive
-            // existing remotely is what the operator asked for by pushing it:
-            // tick it for them, inside a panel that still names every package.
-            setInstallLocal(installable.length > 0)
-            setPending('apply')
-          }
+          const startApply = () => setPending('apply')
 
           const toggleLocal = (name) => () =>
             setSelected((current) => ({ ...current, [name]: current[name] !== true }))
+
+          const toggleApplyLocal = (name) => () =>
+            setApplySelected((current) => ({ ...current, [name]: current[name] === false }))
 
           const confirmPanel =
             pending === 'push'
@@ -502,23 +531,24 @@ window.__ModuleLoader__.load({
                     { style: styles.confirm },
                     h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, t('applyConfirmTitle')),
                     h('div', null, t('applyConfirmBody')),
-                    installable.length > 0
-                      ? h(
-                          'label',
-                          { style: styles.check },
-                          h('input', {
-                            type: 'checkbox',
-                            checked: installLocal,
-                            onChange: (event) => setInstallLocal(event.target.checked),
-                          }),
-                          h(
-                            'span',
+                    h(
+                      'div',
+                      { style: { margin: '8px 0 0 0' } },
+                      applyChosen.length === 0
+                        ? h('div', { style: styles.hint }, t('applyNoLocal'))
+                        : h(
+                            'div',
                             null,
-                            `${t('installLocal')}（${installable.length}）`,
-                            h('div', { style: styles.hint }, installable.map((item) => item.name).join('、')),
+                            h('div', { style: styles.hint }, t('applyLocalList')),
+                            h(
+                              'ul',
+                              { style: { margin: '0', paddingLeft: '20px' } },
+                              applyChosen.map((item) =>
+                                h('li', { key: item.name }, `${item.name}${item.version ? ` ${item.version}` : ''}`),
+                              ),
+                            ),
                           ),
-                        )
-                      : h('div', { style: styles.hint }, t('applyNoLocal')),
+                    ),
                     h(
                       'div',
                       { style: styles.row },
@@ -527,7 +557,11 @@ window.__ModuleLoader__.load({
                         {
                           style: styles.danger,
                           disabled: busy,
-                          onClick: () => void runAction('pull-apply', { installLocalBundles: installLocal }),
+                          onClick: () =>
+                            void runAction('pull-apply', {
+                              installLocalBundles: applyChosen.length > 0,
+                              localBundles: applyChosen.map((item) => item.name).join(','),
+                            }),
                         },
                         t('confirmApply'),
                       ),
@@ -618,6 +652,7 @@ window.__ModuleLoader__.load({
                 h('button', { style: styles.button, disabled: busy, onClick: () => void loadInventory() }, t('refresh')),
               ),
               h('div', { style: styles.note, marginTop: '8px' }, t('localHint')),
+              h('div', { style: styles.group }, t('localGroup')),
               localItems.length === 0
                 ? h('div', { style: styles.note }, t('localEmpty'))
                 : h(
@@ -647,6 +682,41 @@ window.__ModuleLoader__.load({
                             item.missing === true
                               ? item.dir
                               : `${item.fileCount} ${t('files')} · ${formatBytes(item.bytes)} · ${item.dir}`,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              h('div', { style: styles.group }, t('remoteGroup')),
+              remoteLocal.length === 0
+                ? h('div', { style: styles.note }, t('remoteEmpty'))
+                : h(
+                    'div',
+                    { style: styles.list },
+                    remoteLocal.map((item) =>
+                      h(
+                        'label',
+                        { key: `remote:${item.name}`, style: styles.item },
+                        h('input', {
+                          type: 'checkbox',
+                          checked: item.archive === true && applySelected[item.name] !== false,
+                          disabled: busy || item.archive !== true,
+                          onChange: toggleApplyLocal(item.name),
+                        }),
+                        h(
+                          'span',
+                          null,
+                          h('span', { style: { fontWeight: 500 } }, item.name),
+                          item.version ? h('span', { style: styles.hint }, ` ${item.version}`) : null,
+                          item.archive === true
+                            ? h('span', { style: styles.badge }, t('remoteInstallable'))
+                            : h('span', { style: styles.badge }, t('remoteNoArchive')),
+                          h(
+                            'div',
+                            { style: styles.hint },
+                            [item.deviceId ? `${t('remoteFrom')} ${item.deviceId}` : '', item.createdAt ? new Date(item.createdAt).toLocaleString() : '']
+                              .filter(Boolean)
+                              .join(' · '),
                           ),
                         ),
                       ),

@@ -9,7 +9,7 @@ export const name = 'dsh-config-sync'
 export const inject = ['tools']
 
 const SCHEMA = 1
-const USER_AGENT = 'dsh-config-sync/0.3.1'
+const USER_AGENT = 'dsh-config-sync/0.3.2'
 const OPEN_UI_TIMER_MS = 800
 const DEFAULT_ROWS = ['llm-pi-ai', 'dsh-llm-openai-completions', 'agent-preset-registry']
 const SKIP_DIRS = new Set(['node_modules', '.git', '.pnpm', 'dist-cache'])
@@ -1147,15 +1147,48 @@ export function apply(ctx, rawConfig) {
               const state = await ensureDevice(await readState())
               const local = await inventoryLocalBundles(ctx, active)
               const uploaded = []
-              const remoteBundles = []
+              let remoteBundles = []
+              const remoteLocal = []
               let remoteError = ''
               if (active.baseUrl) {
                 try {
                   const auth = await webdavAuth(ctx, active)
-                  for (const name of await listRemote(active, auth)) remoteBundles.push(name)
+                  remoteBundles = await listRemote(active, auth)
                   for (const item of local) {
                     const { response } = await dav(active, auth, 'HEAD', `bundles/${encodeURIComponent(item.name)}.json`)
                     if (response.ok) uploaded.push(item.name)
+                  }
+                  // Another device's local-path bundles are installable here even
+                  // though this device has no such directory yet: the newest
+                  // snapshot names what it carried. Deriving the apply list from
+                  // the local inventory hid this choice on a fresh device.
+                  const manifests = []
+                  for (const name of remoteBundles.filter((item) => /^manifest-.*\.json$/.test(item))) {
+                    const text = await getText(active, auth, name)
+                    if (!text) continue
+                    try {
+                      manifests.push(JSON.parse(text))
+                    } catch {
+                      // An unreadable manifest contributes nothing to the list.
+                    }
+                  }
+                  manifests.sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)))
+                  const newest = manifests[0]
+                  const declared = new Map()
+                  for (const item of newest?.bundles ?? []) {
+                    if (item.kind === 'local') declared.set(item.name, { name: item.name, version: item.version ?? null })
+                  }
+                  for (const name of Array.isArray(newest?.localBundles) ? newest.localBundles : []) {
+                    if (!declared.has(name)) declared.set(name, { name, version: null })
+                  }
+                  for (const [name, info] of declared) {
+                    const { response } = await dav(active, auth, 'HEAD', `bundles/${encodeURIComponent(name)}.json`)
+                    remoteLocal.push({
+                      ...info,
+                      archive: response.ok,
+                      deviceId: newest?.deviceId ?? null,
+                      createdAt: newest?.createdAt ?? null,
+                    })
                   }
                 } catch (error) {
                   remoteError = String(error?.message ?? error)
@@ -1164,11 +1197,21 @@ export function apply(ctx, rawConfig) {
               await trace(
                 `inventory: local=${local.map((item) => item.name).join(',') || 'none'} uploaded=${
                   uploaded.join(',') || 'none'
-                } remote=${remoteError ? `error ${remoteError}` : 'ok'}`,
+                } remoteLocal=${remoteLocal.map((item) => `${item.name}${item.archive ? '' : '(no archive)'}`).join(',') || 'none'} remote=${
+                  remoteError ? `error ${remoteError}` : 'ok'
+                }`,
               )
               return json({
                 ok: true,
-                inventory: { deviceId: state.deviceId, local, uploaded, remoteBundles, remoteError, baseUrl: active.baseUrl },
+                inventory: {
+                  deviceId: state.deviceId,
+                  local,
+                  uploaded,
+                  remoteBundles,
+                  remoteLocal,
+                  remoteError,
+                  baseUrl: active.baseUrl,
+                },
               })
             } catch (error) {
               return json({ ok: false, error: String(error?.message ?? error) })
