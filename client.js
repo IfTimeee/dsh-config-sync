@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
     // Must move together with the Host half: a browser refresh reloads this
     // file while the Host code keeps running until dsh restarts, and the two
     // versions can disagree about what the bridge answers.
-    const CLIENT_VERSION = '0.4.1'
+    const CLIENT_VERSION = '0.4.2'
 
     const DICT = {
       zh: {

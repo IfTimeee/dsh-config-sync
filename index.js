@@ -9,7 +9,7 @@ export const name = 'dsh-config-sync'
 export const inject = ['tools']
 
 const SCHEMA = 1
-const VERSION = '0.4.1'
+const VERSION = '0.4.2'
 const USER_AGENT = `dsh-config-sync/${VERSION}`
 const OPEN_UI_TIMER_MS = 800
 const DEFAULT_ROWS = ['llm-pi-ai', 'dsh-llm-openai-completions', 'agent-preset-registry']
@@ -569,7 +569,7 @@ async function inventoryLocalBundles(ctx, cfg) {
   return items.sort((a, b) => a.name.localeCompare(b.name))
 }
 
-function renderPlan(manifest, plan) {
+function renderPlan(manifest, plan, options = {}) {
   const lines = []
   lines.push(`远端快照：设备 ${manifest.deviceId}（${manifest.deviceLabel ?? '未命名'}），创建于 ${manifest.createdAt}`)
   if (Array.isArray(manifest.localBundles) && manifest.localBundles.length > 0) {
@@ -587,7 +587,12 @@ function renderPlan(manifest, plan) {
     for (const item of plan.bundles) lines.push(`  - ${item.name}@${item.version ?? '?'}：${item.note}`)
   }
   if (plan.credentials.length) {
-    lines.push(`密钥：${plan.credentials.length} 个待写入（需 confirmSecrets: true 才会执行）`)
+    // Confirmed keys are reported as what will happen, not as a pending flag.
+    lines.push(
+      options.confirmSecrets === true
+        ? `密钥：${plan.credentials.length} 个将写入本机`
+        : `密钥：${plan.credentials.length} 个待写入（应用前需再次确认密钥）`,
+    )
     for (const ref of plan.credentials) lines.push(`  - ${ref}`)
   }
   if (plan.blocked.length) {
@@ -757,7 +762,7 @@ async function applyPlan(ctx, cfg, manifest, plan, options) {
 
   if (plan.credentials.length) {
     if (!options.confirmSecrets) {
-      results.push(`密钥：${plan.credentials.length} 个未写入（需 confirmSecrets: true）`)
+      results.push(`密钥：${plan.credentials.length} 个未写入（应用前没有确认密钥，已跳过）`)
     } else {
       const credentials = ctx.get('credentials')
       const passphrase = await resolvePassphrase(ctx, cfg)
@@ -1049,7 +1054,7 @@ export function apply(ctx, rawConfig) {
         if (!manifest) return `远端没有设备 ${args.fromDevice} 的快照。`
         if (manifest.schema !== SCHEMA) return `远端快照版本 ${manifest.schema} 与本插件 ${SCHEMA} 不一致。`
         const plan = await buildPlan(ctx, active, manifest)
-        const report = renderPlan(manifest, plan)
+        const report = renderPlan(manifest, plan, { confirmSecrets: args.confirmSecrets === true })
         if (!args.apply) return report
         const results = await applyPlan(ctx, active, manifest, plan, {
           confirmSecrets: args.confirmSecrets === true,
@@ -1100,7 +1105,7 @@ export function apply(ctx, rawConfig) {
         includeLocalBundles: Array.isArray(request.includeLocalBundles) ? request.includeLocalBundles : undefined,
       })
     }
-    if (action === 'pull') return handlers.config_sync_pull({})
+    if (action === 'pull') return handlers.config_sync_pull({ confirmSecrets: request.confirmSecrets === true })
     if (action === 'pull-apply') {
       return handlers.config_sync_pull({
         apply: true,
