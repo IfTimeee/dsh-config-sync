@@ -65,6 +65,31 @@ git clone https://github.com/IfTimeee/dsh-config-sync.git
 - 远端密钥文件用同步口令派生（scrypt + AES-256-GCM）加密；明文不会离开本机。
 - WebDAV 口令与同步口令只从 `credentials` 读取，不写进配置行。
 
+## 服务器（npm 安装的 dsh）
+
+`npm i -g @deepseek-ai/dsh` 装出来的 CLI **不带 pnpm**，而 `dsh plugin` 就是把参数转发给 profile 目录里的 pnpm，所以必须先让那台机器有 pnpm：
+
+```bash
+node -v                      # dsh 0.2.2-rc.5 要求 >= 24.9
+dsh --version                # 期望 0.2.2-rc.5
+npm i -g pnpm@11             # 或 corepack enable pnpm
+pnpm -v
+```
+
+然后二选一：
+
+```bash
+# A. 用服务器上的 Web GUI 装（推荐，它会处理 bundle 选中与激活）
+dsh web                      # 打开 Plugins → Add plugin → 填 git 地址
+```
+
+```bash
+# B. 命令行只做 pnpm 安装，还需要在 GUI 或 profile 里选中该 bundle
+dsh plugin --profile web add git+https://github.com/IfTimeee/dsh-config-sync.git -w
+```
+
+之后在 `~/.dsh/.credentials.yaml` 写 `DSH_SYNC_WEBDAV_PASSWORD` / `DSH_SYNC_PASSPHRASE`，再用 `config_sync_configure` 配地址。若 `dsh web` 由 systemd 托管，注意服务的 PATH 里要有 `pnpm`（通常在 `/usr/local/bin`）。
+
 ## 安装报错
 
 **`Command failed with ENOENT: spawn pnpm ENOENT`** —— 不是仓库的问题，是执行安装的那个进程环境里找不到 `pnpm`。
