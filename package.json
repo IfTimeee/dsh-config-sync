@@ -1,14 +1,10 @@
 {
   "name": "@local/dsh-config-sync",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Manual WebDAV sync of DSH profile configuration (model providers, presets and plugin inventory, optional keys) between devices.",
+  "description": "Manual WebDAV sync of DSH profile configuration (model providers, presets and plugin inventory, optional keys) between devices, with a settings page.",
   "license": "MIT",
-  "engines": {
-    "node": ">=22.19.0",
-    "dsh": ">=0.2.0-0 <0.3.0-0"
-  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/IfTimeee/dsh-config-sync.git"
@@ -24,13 +20,19 @@
     "config-sync",
     "plugin"
   ],
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": ">=0.2.0-0 <0.3.0-0"
+  },
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -41,7 +43,14 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-locale"
+      ]
     }
   }
 }
-

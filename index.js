@@ -2,31 +2,79 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, 
 import { promises as fs } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
+import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 export const name = 'dsh-config-sync'
 export const inject = ['tools']
 
 const SCHEMA = 1
-const USER_AGENT = 'dsh-config-sync/0.1.0'
+const USER_AGENT = 'dsh-config-sync/0.2.0'
+const OPEN_UI_TIMER_MS = 800
 const DEFAULT_ROWS = ['llm-pi-ai', 'dsh-llm-openai-completions', 'agent-preset-registry']
 const SKIP_DIRS = new Set(['node_modules', '.git', '.pnpm', 'dist-cache'])
 
+/**
+ * Every field is volatile so the settings page can read and edit this row live:
+ * the WebDAV target is applied without restarting the plugin, and `request` /
+ * `status` form a small command channel between the page and this Host half.
+ */
+export const Config = z.object({
+  baseUrl: z.string().default('').volatile(),
+  rootPath: z.string().default('/dsh-config-sync').volatile(),
+  username: z.string().default('').volatile(),
+  passwordRef: z.string().default('DSH_SYNC_WEBDAV_PASSWORD').volatile(),
+  passphraseRef: z.string().default('DSH_SYNC_PASSPHRASE').volatile(),
+  rows: z.array(z.string()).default(DEFAULT_ROWS).volatile(),
+  secretRefs: z.array(z.string()).default([]).volatile(),
+  includeSecrets: z.boolean().default(false).volatile(),
+  deviceLabel: z.string().default('').volatile(),
+  // Reserved for older builds that drove the page through configuration; the
+  // settings page now calls the token-guarded bridge route instead.
+  request: z.string().default('').volatile(),
+  status: z.string().default('').volatile(),
+})
+
+/** Read a config field that may be a live volatile accessor. */
+function readField(value, fallback) {
+  if (value !== null && typeof value === 'object' && typeof value.get === 'function') {
+    const current = value.get()
+    return current === undefined || current === null ? fallback : current
+  }
+  return value === undefined || value === null ? fallback : value
+}
+
 function defaultConfig(raw) {
-  const c = raw && typeof raw === 'object' ? raw : {}
-  const text = (value, fallback) => (typeof value === 'string' && value.trim() ? value.trim() : fallback)
+  const text = (value, fallback) => {
+    const current = readField(value, fallback)
+    return typeof current === 'string' && current.trim() ? current.trim() : fallback
+  }
+  const flag = (value, fallback) => {
+    const current = readField(value, fallback)
+    return typeof current === 'boolean' ? current : fallback
+  }
+  const list = (value, fallback) => {
+    const current = readField(value, fallback)
+    return Array.isArray(current) ? current.filter((item) => typeof item === 'string') : fallback
+  }
+  const rows = list(raw?.rows, DEFAULT_ROWS)
   return {
-    baseUrl: text(c.baseUrl, ''),
-    rootPath: text(c.rootPath, '/dsh-config-sync'),
-    username: text(c.username, ''),
-    passwordRef: text(c.passwordRef, 'DSH_SYNC_WEBDAV_PASSWORD'),
-    passphraseRef: text(c.passphraseRef, 'DSH_SYNC_PASSPHRASE'),
-    rows: Array.isArray(c.rows) && c.rows.length ? c.rows.filter((row) => typeof row === 'string') : DEFAULT_ROWS,
-    secretRefs: Array.isArray(c.secretRefs) ? c.secretRefs.filter((row) => typeof row === 'string') : [],
-    includeSecrets: c.includeSecrets === true,
-    deviceLabel: typeof c.deviceLabel === 'string' ? c.deviceLabel : '',
-    timeoutMs: Number.isFinite(c.timeoutMs) && c.timeoutMs >= 1000 ? c.timeoutMs : 20000,
-    maxBundleBytes: Number.isFinite(c.maxBundleBytes) && c.maxBundleBytes > 0 ? c.maxBundleBytes : 8 * 1024 * 1024,
+    baseUrl: text(raw?.baseUrl, ''),
+    rootPath: text(raw?.rootPath, '/dsh-config-sync'),
+    username: text(raw?.username, ''),
+    passwordRef: text(raw?.passwordRef, 'DSH_SYNC_WEBDAV_PASSWORD'),
+    passphraseRef: text(raw?.passphraseRef, 'DSH_SYNC_PASSPHRASE'),
+    rows: rows.length > 0 ? rows : DEFAULT_ROWS,
+    secretRefs: list(raw?.secretRefs, []),
+    includeSecrets: flag(raw?.includeSecrets, false),
+    deviceLabel: text(raw?.deviceLabel, ''),
+    request: text(raw?.request, ''),
+    timeoutMs: Number.isFinite(readField(raw?.timeoutMs, 20000)) && readField(raw?.timeoutMs, 20000) >= 1000
+      ? readField(raw?.timeoutMs, 20000)
+      : 20000,
+    maxBundleBytes: Number.isFinite(readField(raw?.maxBundleBytes, 8 * 1024 * 1024))
+      ? readField(raw?.maxBundleBytes, 8 * 1024 * 1024)
+      : 8 * 1024 * 1024,
   }
 }
 
@@ -593,12 +641,13 @@ async function applyPlan(ctx, cfg, manifest, plan, options) {
 }
 
 export function apply(ctx, rawConfig) {
-  const cfg = defaultConfig(rawConfig)
-  // A saved configuration restarts this plugin, so the activation value stays current.
-  const configured = () => cfg
+  // Volatile fields change in place, so every call re-reads the live config.
+  const configured = () => defaultConfig(rawConfig)
+  const handlers = {}
 
-  const tool = (options) =>
-    ctx.tools.register(
+  const tool = (options) => {
+    handlers[options.name] = options.execute
+    return ctx.tools.register(
       defineTool({
         ...options,
         output: {
@@ -607,6 +656,7 @@ export function apply(ctx, rawConfig) {
         },
       }),
     )
+  }
 
   tool({
     name: 'config_sync_status',
@@ -845,4 +895,104 @@ export function apply(ctx, rawConfig) {
       }
     },
   })
+  // --------------------------------------------------------------- Web bridge
+  // The settings page reaches these actions over one token-guarded HTTP
+  // resource. Host-side configuration writes are refused as nested HMR
+  // transactions when they start inside a plugin's own activation or timeout
+  // context, while an inbound HTTP request runs in the server's context.
+  const webServer = ctx.get('webServer')
+  let bridgeToken = null
+  let lastStatus = { kind: 'idle', at: new Date().toISOString(), text: '' }
+
+  const json = (value, status = 200) =>
+    new Response(JSON.stringify(value), {
+      status,
+      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    })
+
+  const trace = async (message) => {
+    try {
+      await fs.mkdir(stateDir(), { recursive: true })
+      await fs.appendFile(join(stateDir(), 'bridge.log'), `${new Date().toISOString()} ${message}\n`, 'utf8')
+    } catch {
+      // Diagnostics must never break an action.
+    }
+  }
+
+  const runRequest = async (request) => {
+    const action = typeof request.action === 'string' ? request.action : 'status'
+    await trace(`running ${action}`)
+    if (action === 'push') {
+      return handlers.config_sync_push({
+        confirmSecrets: request.confirmSecrets === true,
+        includeLocalBundles: Array.isArray(request.includeLocalBundles) ? request.includeLocalBundles : undefined,
+      })
+    }
+    if (action === 'pull') return handlers.config_sync_pull({})
+    if (action === 'pull-apply') {
+      return handlers.config_sync_pull({
+        apply: true,
+        confirmSecrets: request.confirmSecrets === true,
+        installLocalBundles: request.installLocalBundles === true,
+        fromDevice: typeof request.fromDevice === 'string' && request.fromDevice ? request.fromDevice : undefined,
+      })
+    }
+    return handlers.config_sync_status({ verbose: request.verbose === true })
+  }
+
+  if (webServer) {
+    bridgeToken = randomBytes(16).toString('hex')
+    ctx.effect(() =>
+      webServer.tapIndex((html) =>
+        html.replace(
+          '</head>',
+          `<script>window.__DSH_CONFIG_SYNC__=${JSON.stringify({ token: bridgeToken })}</script></head>`,
+        ),
+      ),
+    )
+    ctx.effect(() =>
+      webServer.register({
+        kind: 'prefix',
+        path: '/config-sync',
+        resource: async (request) => {
+          const url = new URL(request.url)
+          if (url.searchParams.get('token') !== bridgeToken) return json({ error: 'forbidden' }, 403)
+          if (request.method === 'GET') {
+            const active = configured()
+            return json({
+              status: lastStatus,
+              config: {
+                baseUrl: active.baseUrl,
+                username: active.username,
+                rootPath: active.rootPath,
+                deviceLabel: active.deviceLabel,
+                includeSecrets: active.includeSecrets,
+              },
+            })
+          }
+          if (request.method !== 'POST') return json({ error: 'method-not-allowed' }, 405)
+          let payload
+          try {
+            payload = await request.json()
+          } catch {
+            return json({ error: 'invalid-json' }, 400)
+          }
+          const action = typeof payload?.action === 'string' ? payload.action : 'status'
+          lastStatus = { kind: 'running', at: new Date().toISOString(), text: `正在执行 ${action}` }
+          try {
+            const text = await runRequest({ ...payload, action })
+            lastStatus = { kind: 'ok', at: new Date().toISOString(), text }
+            await trace(`finished ${action}`)
+            return json({ ok: true, status: lastStatus })
+          } catch (error) {
+            lastStatus = { kind: 'error', at: new Date().toISOString(), text: String(error?.message ?? error) }
+            await trace(`failed ${action}: ${error?.message ?? error}`)
+            return json({ ok: false, status: lastStatus })
+          }
+        },
+      }),
+    )
+  } else {
+    void trace('webServer service unavailable; the settings page cannot run actions')
+  }
 }
