@@ -93,7 +93,18 @@ window.__ModuleLoader__.load({
     }
 
     function resolveSettings(ctx) {
-      return ctx.remote?.settings ?? ctx.get?.('remote.settings')
+      // `remote.settings` is its own injected service; Remote calls answer an
+      // `{ ok, value }` envelope instead of throwing.
+      return ctx.remote?.settings
+    }
+
+    function unwrap(response, label) {
+      if (response !== null && typeof response === 'object' && 'ok' in response) {
+        if (response.ok === true) return response.value
+        const message = response.error?.message ?? response.error?.code ?? `${label} refused`
+        throw new Error(message)
+      }
+      return response
     }
 
     function bridgeUrl(params) {
@@ -115,7 +126,8 @@ window.__ModuleLoader__.load({
     }
 
     async function describeOwn(service) {
-      const descriptors = await service.describe()
+      const response = unwrap(await service.describe(), 'settings.describe')
+      const descriptors = Array.isArray(response) ? response : []
       return descriptors.find((item) => item.ns === NS)
     }
 
@@ -179,7 +191,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'remote', 'remote.settings'],
       apply(ctx) {
         const t = bindText(ctx)
         const settings = () => resolveSettings(ctx)
@@ -253,16 +265,19 @@ window.__ModuleLoader__.load({
             if (!service) throw new Error(t('noRemote'))
             const found = await describeOwn(service)
             if (!found) throw new Error(t('missing'))
-            await service.mutate(
-              NS,
-              [
-                { op: 'set', path: ['baseUrl'], value: form.baseUrl },
-                { op: 'set', path: ['username'], value: form.username },
-                { op: 'set', path: ['rootPath'], value: form.rootPath || '/dsh-config-sync' },
-                { op: 'set', path: ['deviceLabel'], value: form.deviceLabel },
-                { op: 'set', path: ['includeSecrets'], value: form.includeSecrets },
-              ],
-              found.revision,
+            unwrap(
+              await service.mutate(
+                NS,
+                [
+                  { op: 'set', path: ['baseUrl'], value: form.baseUrl },
+                  { op: 'set', path: ['username'], value: form.username },
+                  { op: 'set', path: ['rootPath'], value: form.rootPath || '/dsh-config-sync' },
+                  { op: 'set', path: ['deviceLabel'], value: form.deviceLabel },
+                  { op: 'set', path: ['includeSecrets'], value: form.includeSecrets },
+                ],
+                found.revision,
+              ),
+              'settings.mutate',
             )
             setDirty(false)
           }, [form, t])
