@@ -9,7 +9,7 @@ export const name = 'dsh-config-sync'
 export const inject = ['tools']
 
 const SCHEMA = 1
-const VERSION = '0.4.2'
+const VERSION = '0.4.3'
 const USER_AGENT = `dsh-config-sync/${VERSION}`
 const OPEN_UI_TIMER_MS = 800
 const DEFAULT_ROWS = ['llm-pi-ai', 'dsh-llm-openai-completions', 'agent-preset-registry']
@@ -496,6 +496,17 @@ async function archiveBundle(dir, maxBytes) {
   return { files }
 }
 
+function isLocalSpec(spec) {
+  if (typeof spec !== 'string' || spec.length === 0) return false
+  return /^(link:|file:)/.test(spec) || isAbsolute(spec) || /^[A-Za-z]:[\\/]/.test(spec)
+}
+
+function dirFromLocalSpec(spec) {
+  const target = String(spec).replace(/^(link:|file:)/, '')
+  if (isAbsolute(target) || /^[A-Za-z]:[\\/]/.test(target)) return target
+  return resolve(profileDir(), target)
+}
+
 async function localBundleDirs() {
   const manifestPath = join(profileDir(), 'package.json')
   let manifest
@@ -508,11 +519,46 @@ async function localBundleDirs() {
   const dependencies = { ...(manifest.dependencies ?? {}), ...(manifest.devDependencies ?? {}) }
   for (const [dependency, spec] of Object.entries(dependencies)) {
     if (typeof spec !== 'string') continue
-    if (!/^(link:|file:)/.test(spec)) continue
-    const target = spec.replace(/^(link:|file:)/, '')
-    result.set(dependency, isAbsolute(target) ? target : resolve(profileDir(), target))
+    if (!isLocalSpec(spec)) continue
+    result.set(dependency, dirFromLocalSpec(spec))
   }
   return result
+}
+
+/**
+ * The directory a local-path bundle was installed from. The profile manifest is
+ * one record; pnpm can rewrite that spec, so the manager's own `source` outranks
+ * a guess and is what makes another device's installed archive visible here.
+ */
+async function localBundleDirFor(ctx, name) {
+  const dirs = await localBundleDirs()
+  if (dirs.has(name)) return dirs.get(name)
+  const manager = ctx.get('pluginManager')
+  if (!manager) return null
+  const bundle = (await manager.listBundles()).find((item) => item.name === name && item.installed)
+  const spec = bundle?.source ?? bundle?.installTarget?.spec ?? ''
+  return isLocalSpec(spec) ? dirFromLocalSpec(spec) : null
+}
+
+async function measureBundle(dir) {
+  let fileCount = 0
+  let bytes = 0
+  const walk = async (current) => {
+    for (const entry of await fs.readdir(current, { withFileTypes: true })) {
+      const absolute = join(current, entry.name)
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue
+        await walk(absolute)
+        continue
+      }
+      if (!entry.isFile()) continue
+      const stat = await fs.stat(absolute)
+      fileCount += 1
+      bytes += stat.size
+    }
+  }
+  await walk(dir)
+  return { fileCount, bytes }
 }
 
 /**
@@ -521,47 +567,37 @@ async function localBundleDirs() {
  * remote already carries an archive for it.
  */
 async function inventoryLocalBundles(ctx, cfg) {
-  const dirs = await localBundleDirs()
   const manager = ctx.get('pluginManager')
-  const installed = new Map(
-    (manager ? await manager.listBundles() : []).filter((bundle) => bundle.installed).map((bundle) => [bundle.name, bundle]),
-  )
+  const bundles = manager ? await manager.listBundles() : []
+  const byName = new Map(bundles.filter((bundle) => bundle.installed).map((bundle) => [bundle.name, bundle]))
+  const candidates = new Map(await localBundleDirs())
+  for (const bundle of bundles) {
+    if (!bundle.installed || bundle.official === true) continue
+    if (bundle.availability !== 'profile') continue
+    if (bundle.name === '@local/dsh-config-sync') continue
+    if (candidates.has(bundle.name)) continue
+    const spec = bundle.source ?? bundle.installTarget?.spec ?? ''
+    if (isLocalSpec(spec)) candidates.set(bundle.name, dirFromLocalSpec(spec))
+  }
   const items = []
-  for (const [bundleName, dir] of dirs) {
+  for (const [bundleName, dir] of candidates) {
     // The sync plugin bootstraps itself on every device; its own sources are
     // never part of a snapshot.
     if (bundleName === '@local/dsh-config-sync') continue
-    let fileCount = 0
-    let bytes = 0
+    const state = byName.get(bundleName)
+    let measured = null
     try {
-      const walk = async (current) => {
-        for (const entry of await fs.readdir(current, { withFileTypes: true })) {
-          const absolute = join(current, entry.name)
-          if (entry.isDirectory()) {
-            if (SKIP_DIRS.has(entry.name)) continue
-            await walk(absolute)
-            continue
-          }
-          if (!entry.isFile()) continue
-          const stat = await fs.stat(absolute)
-          fileCount += 1
-          bytes += stat.size
-        }
-      }
-      await walk(dir)
+      measured = await measureBundle(dir)
     } catch {
       // A dependency that points at a missing directory cannot be uploaded.
-      items.push({ name: bundleName, dir, missing: true, fileCount: 0, bytes: 0, enabled: false, version: null, tooLarge: false })
-      continue
     }
-    const state = installed.get(bundleName)
     items.push({
       name: bundleName,
       dir,
-      missing: false,
-      fileCount,
-      bytes,
-      tooLarge: bytes > cfg.maxBundleBytes,
+      missing: measured === null,
+      fileCount: measured?.fileCount ?? 0,
+      bytes: measured?.bytes ?? 0,
+      tooLarge: (measured?.bytes ?? 0) > cfg.maxBundleBytes,
       enabled: state?.enabled === true,
       version: state?.version ?? null,
     })
@@ -824,6 +860,14 @@ export function apply(ctx, rawConfig) {
       const state = await ensureDevice(await readState())
       lines.push(`设备 ID：${state.deviceId}`)
       lines.push(`插件版本：${VERSION}（Host 半；设置页显示的 Host 版本与它不同，说明 dsh 没重启）`)
+      let manifestState = '缺失'
+      try {
+        JSON.parse(await fs.readFile(join(profileDir(), 'package.json'), 'utf8'))
+        manifestState = '存在'
+      } catch {
+        manifestState = '缺失或无法解析'
+      }
+      lines.push(`profile 目录：${profileDir()}（package.json ${manifestState}）`)
       const pnpm = await locatePnpm()
       lines.push(
         `PATH 中的 pnpm：${pnpm.path ?? '未找到（插件安装会失败；桌面端可能改用自带运行时，此值仅供参考）'}`,
@@ -840,6 +884,14 @@ export function apply(ctx, rawConfig) {
       }
       lines.push(`配置行：${Object.keys(snapshot.rows).length} 个（${[...targetRows(ctx, active)].join(', ')}）`)
       lines.push(`插件 bundle：${snapshot.bundles.length} 个（非官方、已安装）`)
+      const localItems = await inventoryLocalBundles(ctx, active).catch(() => [])
+      lines.push(
+        `本地路径插件：${localItems.length} 个${
+          localItems.length > 0
+            ? `（${localItems.map((item) => `${item.name}@${item.version ?? '?'}${item.missing ? ' 目录缺失' : ''}`).join(', ')}）`
+            : '（本机没有 link:/file: 依赖）'
+        }`,
+      )
       lines.push(`Agent 预设：${snapshot.presets.length} 个（由 bundle 声明，随 bundle 同步）`)
       lines.push(`密钥同步：${active.includeSecrets ? `开启，引用 ${snapshot.refs.join(', ') || '无'}` : '关闭'}`)
       if (args.verbose) {
@@ -982,9 +1034,8 @@ export function apply(ctx, rawConfig) {
         const localBundles = Array.isArray(args.includeLocalBundles) ? args.includeLocalBundles : []
         const uploaded = []
         if (localBundles.length > 0) {
-          const dirs = await localBundleDirs()
           for (const bundleName of localBundles) {
-            const dir = dirs.get(bundleName)
+            const dir = await localBundleDirFor(ctx, bundleName)
             if (!dir) {
               lines.push(`本地插件 ${bundleName}：不是本地路径依赖，已跳过`)
               continue
