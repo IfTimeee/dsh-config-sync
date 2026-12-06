@@ -19,7 +19,7 @@ window.__ModuleLoader__.load({
       zh: {
         navLabel: '配置同步',
         title: '配置同步（WebDAV）',
-        subtitle: '手动把本机配置推送到 WebDAV，或从其他设备拉取。密钥默认不同步。',
+        subtitle: '手动把本机配置推送到 WebDAV，或从其他设备拉取。密钥默认不同步，本地路径插件的内容也不会自动上传。',
         endpoint: 'WebDAV 地址',
         username: '用户名',
         rootPath: '远端目录',
@@ -46,11 +46,31 @@ window.__ModuleLoader__.load({
         credentials: '口令与密钥保存在 $DSH_HOME/.credentials.yaml 的 refs 下，不写进配置文件。',
         previewHint: '先预览再应用：应用会改写配置行并可能安装插件。',
         saveFirst: '先保存连接，再执行同步。',
+        localTitle: '本地插件内容',
+        localHint:
+          '这些插件以本地路径安装，文件不会自动上传。勾选后，本次推送才会把它们的文件打包上传到远端；取消勾选不会删除远端已有的包内容。',
+        localEmpty: '本机没有以本地路径安装的插件。',
+        localUploaded: '远端已有内容',
+        localMissing: '目录不存在',
+        localTooLarge: '超过大小上限',
+        refresh: '刷新清单',
+        files: '个文件',
+        pushConfirmTitle: '确认推送',
+        pushConfirmBody: '推送会覆盖远端快照（配置行、插件清单、预设）。以下本地插件内容将一并上传：',
+        pushConfirmEmpty: '本次不含本地插件内容。',
+        applyConfirmTitle: '确认应用',
+        applyConfirmBody: '应用会改写本机配置行，并可能安装、启用或禁用插件。',
+        applyNoLocal: '远端没有已上传的本地插件内容。',
+        installLocal: '同时从远端安装本地插件内容',
+        confirmPush: '确认上传并推送',
+        confirmApply: '确认应用',
+        cancel: '取消',
+        remoteListError: '远端清单读取失败：',
       },
       en: {
         navLabel: 'Config sync',
         title: 'Config sync over WebDAV',
-        subtitle: "Push this device's configuration to WebDAV, or pull another device's. Keys stay out unless enabled.",
+        subtitle: "Push this device's configuration to WebDAV, or pull another device's. Keys stay out unless enabled, and local-path plugin contents are never uploaded on their own.",
         endpoint: 'WebDAV endpoint',
         username: 'User name',
         rootPath: 'Remote folder',
@@ -77,6 +97,26 @@ window.__ModuleLoader__.load({
         credentials: 'Passwords and keys live in refs of $DSH_HOME/.credentials.yaml, never in the config file.',
         previewHint: 'Preview first: applying rewrites config rows and may install plugins.',
         saveFirst: 'Save the connection before syncing.',
+        localTitle: 'Local-path plugins',
+        localHint:
+          'These plugins are installed from a local path and their files are never uploaded by default. Check one to include its files in the next push; unchecking it does not delete archives already on the remote.',
+        localEmpty: 'This device has no local-path plugins.',
+        localUploaded: 'already on remote',
+        localMissing: 'path missing',
+        localTooLarge: 'over size limit',
+        refresh: 'Refresh list',
+        files: 'files',
+        pushConfirmTitle: 'Confirm push',
+        pushConfirmBody: 'The push overwrites the remote snapshot (config rows, plugin list, presets). These local plugin contents will be uploaded too:',
+        pushConfirmEmpty: 'No local plugin contents are included.',
+        applyConfirmTitle: 'Confirm apply',
+        applyConfirmBody: 'Applying rewrites local config rows and may install, enable, or disable plugins.',
+        applyNoLocal: 'The remote has no uploaded local plugin contents.',
+        installLocal: 'Also install local plugin contents from the remote',
+        confirmPush: 'Upload and push',
+        confirmApply: 'Apply now',
+        cancel: 'Cancel',
+        remoteListError: 'Reading the remote listing failed: ',
       },
     }
 
@@ -136,6 +176,13 @@ window.__ModuleLoader__.load({
       return namespaces.find((item) => item.ns === NS)
     }
 
+    function formatBytes(bytes) {
+      if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+      if (bytes < 1024) return `${bytes} B`
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+      return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+    }
+
     const styles = {
       page: { padding: '4px 0 32px', color: 'var(--dsw-alias-label-primary)', maxWidth: '760px' },
       title: { fontSize: '18px', fontWeight: 600, margin: '0 0 4px' },
@@ -172,6 +219,16 @@ window.__ModuleLoader__.load({
         fontWeight: 600,
         cursor: 'pointer',
       },
+      danger: {
+        padding: '7px 14px',
+        borderRadius: '8px',
+        border: '1px solid var(--dsw-alias-state-warn-primary)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        color: 'var(--dsw-alias-state-warn-primary)',
+        fontSize: '13px',
+        fontWeight: 600,
+        cursor: 'pointer',
+      },
       check: { display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '13px', marginTop: '10px' },
       card: {
         border: '1px solid var(--dsw-alias-border-l1)',
@@ -182,6 +239,30 @@ window.__ModuleLoader__.load({
         fontSize: '13px',
         whiteSpace: 'pre-wrap',
         lineHeight: 1.6,
+      },
+      confirm: {
+        border: '1px solid var(--dsw-alias-state-warn-primary)',
+        borderRadius: '10px',
+        padding: '12px 14px',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        marginTop: '18px',
+        fontSize: '13px',
+        lineHeight: 1.6,
+      },
+      section: { marginTop: '26px', paddingTop: '18px', borderTop: '1px solid var(--dsw-alias-border-l1)' },
+      sectionHead: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' },
+      list: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '10px' },
+      item: { display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '13px', padding: '4px 0' },
+      badge: {
+        display: 'inline-block',
+        fontSize: '11px',
+        lineHeight: '16px',
+        padding: '0 6px',
+        borderRadius: '999px',
+        border: '1px solid var(--dsw-alias-border-l2)',
+        color: 'var(--dsw-alias-label-secondary)',
+        marginLeft: '6px',
+        whiteSpace: 'nowrap',
       },
       note: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)', marginTop: '14px', lineHeight: 1.6 },
       error: { color: 'var(--dsw-alias-state-error-primary)', fontSize: '13px', marginTop: '10px' },
@@ -208,6 +289,10 @@ window.__ModuleLoader__.load({
           const [busy, setBusy] = React.useState(false)
           const [dirty, setDirty] = React.useState(false)
           const [confirmed, setConfirmed] = React.useState(false)
+          const [inventory, setInventory] = React.useState({ local: [], uploaded: [], remoteError: '' })
+          const [selected, setSelected] = React.useState({})
+          const [pending, setPending] = React.useState(null)
+          const [installLocal, setInstallLocal] = React.useState(false)
           const [form, setForm] = React.useState({
             baseUrl: '',
             username: '',
@@ -255,15 +340,35 @@ window.__ModuleLoader__.load({
             }
           }, [])
 
+          const loadInventory = React.useCallback(async () => {
+            try {
+              const body = await bridgeCall({ action: 'inventory' })
+              if (body?.inventory) {
+                const next = body.inventory
+                setInventory(next)
+                // Keep the operator's current ticks, but only for bundles that
+                // still exist; a disappeared bundle must not stay selected.
+                setSelected((current) => {
+                  const kept = {}
+                  for (const item of next.local ?? []) if (current[item.name] === true) kept[item.name] = true
+                  return kept
+                })
+              }
+            } catch {
+              // The bridge is polling; a transient failure keeps the old list.
+            }
+          }, [])
+
           React.useEffect(() => {
             void loadDescriptor()
             void loadStatus()
+            void loadInventory()
             const timer = setInterval(() => {
               void loadDescriptor()
               void loadStatus()
             }, 1500)
             return () => clearInterval(timer)
-          }, [loadDescriptor, loadStatus])
+          }, [loadDescriptor, loadInventory, loadStatus])
 
           const save = React.useCallback(async () => {
             const service = settings()
@@ -285,7 +390,8 @@ window.__ModuleLoader__.load({
               'settings.mutate',
             )
             setDirty(false)
-          }, [form, t])
+            void loadInventory()
+          }, [form, loadInventory, t])
 
           const act = React.useCallback(
             async (action, extra = {}) => {
@@ -294,16 +400,30 @@ window.__ModuleLoader__.load({
               try {
                 const body = await bridgeCall({ action, confirmSecrets: confirmed, ...extra })
                 if (body?.status) setStatus(body.status)
-                void loadStatus()
+                return true
               } catch (cause) {
                 const message = String(cause?.message ?? cause)
                 setError(message.includes('403') ? t('noBridge') : message)
+                return false
               } finally {
                 setBusy(false)
               }
             },
-            [confirmed, loadStatus, t],
+            [confirmed, t],
           )
+
+          const finish = React.useCallback(() => {
+            setPending(null)
+            setSelected({})
+            setInstallLocal(false)
+            void loadInventory()
+            void loadStatus()
+          }, [loadInventory, loadStatus])
+
+          const runAction = async (action, extra) => {
+            const ok = await act(action, extra)
+            if (ok) finish()
+          }
 
           const runSave = () => {
             setBusy(true)
@@ -321,8 +441,94 @@ window.__ModuleLoader__.load({
             }))
           }
 
+          const localItems = Array.isArray(inventory.local) ? inventory.local : []
+          const uploaded = Array.isArray(inventory.uploaded) ? inventory.uploaded : []
+          const chosen = localItems.filter((item) => selected[item.name] === true && !item.missing && !item.tooLarge)
+          const installable = localItems.filter((item) => uploaded.includes(item.name))
           const keysOn = form.includeSecrets
           const blocked = busy || (keysOn && !confirmed)
+
+          const startPush = () => setPending('push')
+
+          const startApply = () => setPending('apply')
+
+          const toggleLocal = (name) => () =>
+            setSelected((current) => ({ ...current, [name]: current[name] !== true }))
+
+          const confirmPanel =
+            pending === 'push'
+              ? h(
+                  'div',
+                  { style: styles.confirm },
+                  h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, t('pushConfirmTitle')),
+                  h('div', null, t('pushConfirmBody')),
+                  h(
+                    'div',
+                    { style: { margin: '8px 0 0 0' } },
+                    chosen.length === 0
+                      ? h('div', { style: styles.hint }, t('pushConfirmEmpty'))
+                      : h(
+                          'ul',
+                          { style: { margin: '0', paddingLeft: '20px' } },
+                          chosen.map((item) =>
+                            h('li', { key: item.name }, `${item.name} · ${item.fileCount} ${t('files')} · ${formatBytes(item.bytes)}`),
+                          ),
+                        ),
+                  ),
+                  h(
+                    'div',
+                    { style: styles.row },
+                    h(
+                      'button',
+                      {
+                        style: styles.danger,
+                        disabled: busy,
+                        onClick: () => void runAction('push', { localBundles: chosen.map((item) => item.name).join(',') }),
+                      },
+                      t('confirmPush'),
+                    ),
+                    h('button', { style: styles.button, disabled: busy, onClick: () => setPending(null) }, t('cancel')),
+                  ),
+                )
+              : pending === 'apply'
+                ? h(
+                    'div',
+                    { style: styles.confirm },
+                    h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, t('applyConfirmTitle')),
+                    h('div', null, t('applyConfirmBody')),
+                    installable.length > 0
+                      ? h(
+                          'label',
+                          { style: styles.check },
+                          h('input', {
+                            type: 'checkbox',
+                            checked: installLocal,
+                            onChange: (event) => setInstallLocal(event.target.checked),
+                          }),
+                          h(
+                            'span',
+                            null,
+                            `${t('installLocal')}（${installable.length}）`,
+                            h('div', { style: styles.hint }, installable.map((item) => item.name).join('、')),
+                          ),
+                        )
+                      : h('div', { style: styles.hint }, t('applyNoLocal')),
+                    h(
+                      'div',
+                      { style: styles.row },
+                      h(
+                        'button',
+                        {
+                          style: styles.danger,
+                          disabled: busy,
+                          onClick: () => void runAction('pull-apply', { installLocalBundles: installLocal }),
+                        },
+                        t('confirmApply'),
+                      ),
+                      h('button', { style: styles.button, disabled: busy, onClick: () => setPending(null) }, t('cancel')),
+                    ),
+                  )
+                : null
 
           return h(
             'div',
@@ -390,11 +596,58 @@ window.__ModuleLoader__.load({
               'div',
               { style: styles.row },
               h('button', { style: styles.primary, disabled: busy, onClick: runSave }, busy ? t('busy') : t('save')),
-              h('button', { style: styles.button, disabled: blocked, onClick: () => act('push') }, t('push')),
+              h('button', { style: styles.button, disabled: blocked, onClick: startPush }, t('push')),
               h('button', { style: styles.button, disabled: blocked, onClick: () => act('pull') }, t('pullPreview')),
-              h('button', { style: styles.button, disabled: blocked, onClick: () => act('pull-apply') }, t('apply')),
+              h('button', { style: styles.button, disabled: blocked, onClick: startApply }, t('apply')),
             ),
             error ? h('div', { style: styles.error }, error) : null,
+            confirmPanel,
+            h(
+              'div',
+              { style: styles.section },
+              h(
+                'div',
+                { style: styles.sectionHead },
+                h('div', null, h('strong', null, t('localTitle')), chosen.length > 0 ? h('span', { style: styles.badge }, `${chosen.length}`) : null),
+                h('button', { style: styles.button, disabled: busy, onClick: () => void loadInventory() }, t('refresh')),
+              ),
+              h('div', { style: styles.note, marginTop: '8px' }, t('localHint')),
+              localItems.length === 0
+                ? h('div', { style: styles.note }, t('localEmpty'))
+                : h(
+                    'div',
+                    { style: styles.list },
+                    localItems.map((item) =>
+                      h(
+                        'label',
+                        { key: item.name, style: styles.item },
+                        h('input', {
+                          type: 'checkbox',
+                          checked: selected[item.name] === true,
+                          disabled: busy || item.missing === true || item.tooLarge === true,
+                          onChange: toggleLocal(item.name),
+                        }),
+                        h(
+                          'span',
+                          null,
+                          h('span', { style: { fontWeight: 500 } }, item.name),
+                          item.version ? h('span', { style: styles.hint }, ` ${item.version}`) : null,
+                          uploaded.includes(item.name) ? h('span', { style: styles.badge }, t('localUploaded')) : null,
+                          item.missing === true ? h('span', { style: styles.badge }, t('localMissing')) : null,
+                          item.tooLarge === true ? h('span', { style: styles.badge }, t('localTooLarge')) : null,
+                          h(
+                            'div',
+                            { style: styles.hint },
+                            item.missing === true
+                              ? item.dir
+                              : `${item.fileCount} ${t('files')} · ${formatBytes(item.bytes)} · ${item.dir}`,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              inventory.remoteError ? h('div', { style: styles.error }, `${t('remoteListError')}${inventory.remoteError}`) : null,
+            ),
             h(
               'div',
               { style: styles.card },

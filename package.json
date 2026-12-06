@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-config-sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Manual WebDAV sync of DSH profile configuration (model providers, presets and plugin inventory, optional keys) between devices, with a settings page.",

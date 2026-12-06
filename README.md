@@ -8,6 +8,7 @@
 |---|---|---|
 | 模型提供商、接管开关、预设注册表 | profile patch 里各配置行（默认 `llm-pi-ai`、`dsh-llm-openai-completions`、`agent-preset-registry`，可扩充） | `configEditor` 写回 profile patch，HMR 生效 |
 | 插件清单 | `pluginManager` 的已安装非官方 bundle | 按 `name@version` 安装、按需启停 |
+| 本地路径插件的内容 | profile `package.json` 里 `link:` / `file:` 依赖 | 默认**不**上传；每次推送单独勾选后才打包上传 |
 | Agent 预设 | 预设是 bundle patch 里的 `@deepseek-ai/dsh-agent-preset` 行 | 随声明它的 bundle 一起同步 |
 | API 密钥（可选） | `$DSH_HOME/.credentials.yaml` 的 `refs` | 加密上传，二次确认后 `credentials.set` 写入 |
 
@@ -39,13 +40,13 @@ config_sync_configure({ baseUrl: "https://dav.example.com/dav", username: "you" 
 git clone https://github.com/IfTimeee/dsh-config-sync.git
 ```
 
-也可以 `pnpm pack` 打出 `local-dsh-config-sync-0.1.0.tgz` 再安装（适合拷到没有 git 的设备）。装好后配置行 `dsh-config-sync` 会自动出现，4 个 `config_sync_*` 工具即可调用。
+也可以 `pnpm pack` 打出 `local-dsh-config-sync-0.3.0.tgz` 再安装（适合拷到没有 git 的设备）。装好后配置行 `dsh-config-sync` 会自动出现，4 个 `config_sync_*` 工具即可调用。
 
 ## 装到其他设备
 
 同步插件自己不能同步自己（先有鸡还是先有蛋），所以每台设备先手动装一次：
 
-1. 把本目录打出的 `local-dsh-config-sync-0.1.0.tgz`（或整个目录）拷到目标设备。
+1. 把本目录打出的 `local-dsh-config-sync-0.3.0.tgz`（或整个目录）拷到目标设备。
 2. 在 **Plugins → Add plugin** 里选该 tgz/目录，或让 agent 用 `plugin_manager install_bundle` 传绝对路径。
 3. 每台设备设置各自的 `deviceLabel`，WebDAV 地址与两个口令引用保持一致。
 
@@ -54,9 +55,9 @@ git clone https://github.com/IfTimeee/dsh-config-sync.git
 - `config_sync_push({ dryRun: true })`：只生成本地快照到 `$DSH_HOME/dsh-config-sync/last-push.json`，用来核对会推送什么。
 - `config_sync_push({})`：上传 `manifest-<deviceId>.json`。
 - `config_sync_push({ confirmSecrets: true })`：本设备开启密钥同步时，确认本次上传包含密钥。
-- `config_sync_push({ includeLocalBundles: ["@local/dsh-companion"] })`：单独同意上传某个本地路径插件的包内容。
+- `config_sync_push({ includeLocalBundles: ["@local/dsh-companion"] })`：单独同意上传某个本地路径插件的包内容；不传这个参数时一个字节都不上传，只带清单里的名字与版本。
 - `config_sync_pull({})`：只出计划（配置行 / bundle / 密钥）。
-- `config_sync_pull({ apply: true })`：执行计划；密钥还需 `confirmSecrets: true`，本地路径插件还需 `installLocalBundles: true`。
+- `config_sync_pull({ apply: true })`：执行计划；密钥还需 `confirmSecrets: true`，本地路径插件还需 `installLocalBundles: true`（可再用 `localBundles: [...]` 只装其中几个）。
 
 ## 冲突与安全
 
@@ -111,10 +112,13 @@ DSH Desktop 自带 pnpm 运行时（本机实测 11.28.5，位于 `$DSH_HOME/dsh
 
 - 填写 WebDAV 地址、用户名、远端目录、设备名，点 **保存连接**（写入插件自己的配置行，volatile 字段，不重启插件）。
 - **推送到远端** / **预览远端** / **应用到本机** 三个按钮走同一套 Host 动作，结果直接显示在页面下方。
+- 推送与应用都是两步：先弹确认卡片，写清会覆盖远端快照、会改写哪些本地配置，再点 **确认上传并推送** / **确认应用** 才执行；**预览远端** 只读，不需要确认。
+- 页面有一块 **本地插件内容**：列出本机所有 `link:` / `file:` 安装的插件、文件数、大小、以及远端是否已有其包内容。**默认全部不勾选**，勾选谁、本次推送就只上传谁；取消勾选不会删除远端已有的包。
+- 应用时，若远端有已上传的本地插件包，确认卡片里会多一个「同时从远端安装本地插件内容」勾选项，默认关闭。
 - 开启「允许同步 API 密钥」后，页面会出现「本次操作包含密钥」的确认勾选；不勾选时按钮禁用，Host 侧也会拒绝。
-- 页面通过一个带一次性令牌的资源路由（`/config-sync?token=…`）调用 Host，令牌由 Host 在渲染页面时注入；未通过 DSH 连接校验的请求在路由前就被拒绝。
+- 页面通过 `/config-sync` 这条只读资源路由调用 Host：请求必须带 `x-config-sync: 1` 或同源，且 `Sec-Fetch-Site` 为 `same-origin`；动作走查询参数（资源路由只应答 GET/HEAD，POST 会被 405）。未通过 DSH 连接校验的请求在路由前就被拒绝。
 
-页面拿不到令牌或插件未激活时，页面会显示原因，工具栏里的四个 `config_sync_*` 工具仍然可用。
+页面拿不到 `settings` Remote、桥接接口返回 403、或插件未激活时，页面会直接显示原因，工具栏里的四个 `config_sync_*` 工具仍然可用。
 
 ## 已知边界
 

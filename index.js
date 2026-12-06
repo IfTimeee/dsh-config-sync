@@ -9,7 +9,7 @@ export const name = 'dsh-config-sync'
 export const inject = ['tools']
 
 const SCHEMA = 1
-const USER_AGENT = 'dsh-config-sync/0.2.0'
+const USER_AGENT = 'dsh-config-sync/0.3.0'
 const OPEN_UI_TIMER_MS = 800
 const DEFAULT_ROWS = ['llm-pi-ai', 'dsh-llm-openai-completions', 'agent-preset-registry']
 const SKIP_DIRS = new Set(['node_modules', '.git', '.pnpm', 'dist-cache'])
@@ -433,9 +433,66 @@ async function localBundleDirs() {
   return result
 }
 
+/**
+ * Local-path bundles can be uploaded only by explicit choice, so the settings
+ * page needs an inventory: the plugin's name, its file count, and whether the
+ * remote already carries an archive for it.
+ */
+async function inventoryLocalBundles(ctx, cfg) {
+  const dirs = await localBundleDirs()
+  const manager = ctx.get('pluginManager')
+  const installed = new Map(
+    (manager ? await manager.listBundles() : []).filter((bundle) => bundle.installed).map((bundle) => [bundle.name, bundle]),
+  )
+  const items = []
+  for (const [bundleName, dir] of dirs) {
+    // The sync plugin bootstraps itself on every device; its own sources are
+    // never part of a snapshot.
+    if (bundleName === '@local/dsh-config-sync') continue
+    let fileCount = 0
+    let bytes = 0
+    try {
+      const walk = async (current) => {
+        for (const entry of await fs.readdir(current, { withFileTypes: true })) {
+          const absolute = join(current, entry.name)
+          if (entry.isDirectory()) {
+            if (SKIP_DIRS.has(entry.name)) continue
+            await walk(absolute)
+            continue
+          }
+          if (!entry.isFile()) continue
+          const stat = await fs.stat(absolute)
+          fileCount += 1
+          bytes += stat.size
+        }
+      }
+      await walk(dir)
+    } catch {
+      // A dependency that points at a missing directory cannot be uploaded.
+      items.push({ name: bundleName, dir, missing: true, fileCount: 0, bytes: 0, enabled: false, version: null, tooLarge: false })
+      continue
+    }
+    const state = installed.get(bundleName)
+    items.push({
+      name: bundleName,
+      dir,
+      missing: false,
+      fileCount,
+      bytes,
+      tooLarge: bytes > cfg.maxBundleBytes,
+      enabled: state?.enabled === true,
+      version: state?.version ?? null,
+    })
+  }
+  return items.sort((a, b) => a.name.localeCompare(b.name))
+}
+
 function renderPlan(manifest, plan) {
   const lines = []
   lines.push(`远端快照：设备 ${manifest.deviceId}（${manifest.deviceLabel ?? '未命名'}），创建于 ${manifest.createdAt}`)
+  if (Array.isArray(manifest.localBundles) && manifest.localBundles.length > 0) {
+    lines.push(`随快照上传的本地插件：${manifest.localBundles.join('、')}`)
+  }
   if (plan.rows.length === 0 && plan.bundles.length === 0 && plan.credentials.length === 0) {
     lines.push('本地已与远端一致，无需应用。')
   }
@@ -534,6 +591,11 @@ async function applyPlan(ctx, cfg, manifest, plan, options) {
     for (const bundle of plan.bundles) {
       try {
         if (bundle.kind === 'local' && options.installLocalBundles) {
+          const selected = Array.isArray(options.localBundles) ? options.localBundles : null
+          if (selected && !selected.includes(bundle.name)) {
+            results.push(`${bundle.name}：跳过（本次未选择该本地插件）`)
+            continue
+          }
           const text = await getText(cfg, await webdavAuth(ctx, cfg), `bundles/${encodeURIComponent(bundle.name)}.json`)
           if (!text) {
             results.push(`${bundle.name}：远端没有本地插件包内容`)
@@ -822,6 +884,7 @@ export function apply(ctx, rawConfig) {
           }
         }
         const localBundles = Array.isArray(args.includeLocalBundles) ? args.includeLocalBundles : []
+        const uploaded = []
         if (localBundles.length > 0) {
           const dirs = await localBundleDirs()
           for (const bundleName of localBundles) {
@@ -837,9 +900,13 @@ export function apply(ctx, rawConfig) {
               createdAt: manifest.createdAt,
               files: archive.files,
             })
+            uploaded.push(bundleName)
             lines.push(`本地插件 ${bundleName}：已上传 ${archive.files.length} 个文件`)
           }
         }
+        // The manifest records which datasets travelled with it, so another
+        // device can report the choice instead of guessing from the listing.
+        manifest.localBundles = uploaded
         await putJson(active, auth, `manifest-${state.deviceId}.json`, manifest)
         const rowsBase = {}
         for (const [id, row] of Object.entries(manifest.rows)) rowsBase[id] = digest(row.override)
@@ -862,6 +929,7 @@ export function apply(ctx, rawConfig) {
       apply: { type: 'boolean', description: 'Apply the reported plan. Default false reports only.' },
       confirmSecrets: { type: 'boolean', description: 'Confirm writing decrypted keys from the remote snapshot.' },
       installLocalBundles: { type: 'boolean', description: 'Install local-path bundles from uploaded archives.' },
+      localBundles: { type: 'array', description: 'Local-path bundle names to install; when provided, other local bundles are skipped.', items: { type: 'string' } },
     },
     async execute(args) {
       const active = configured()
@@ -897,6 +965,7 @@ export function apply(ctx, rawConfig) {
         const results = await applyPlan(ctx, active, manifest, plan, {
           confirmSecrets: args.confirmSecrets === true,
           installLocalBundles: args.installLocalBundles === true,
+          localBundles: Array.isArray(args.localBundles) ? args.localBundles : undefined,
         })
         return `${report}\n\n应用结果：\n${results.length ? results.map((line) => `  - ${line}`).join('\n') : '  - 无变更'}`
       } catch (error) {
@@ -927,6 +996,12 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  const splitList = (value) => {
+    if (typeof value !== 'string' || !value) return undefined
+    const items = value.split(',').map((item) => item.trim()).filter(Boolean)
+    return items.length > 0 ? items : undefined
+  }
+
   const runRequest = async (request) => {
     const action = typeof request.action === 'string' ? request.action : 'status'
     await trace(`running ${action}`)
@@ -942,6 +1017,7 @@ export function apply(ctx, rawConfig) {
         apply: true,
         confirmSecrets: request.confirmSecrets === true,
         installLocalBundles: request.installLocalBundles === true,
+        localBundles: Array.isArray(request.localBundles) ? request.localBundles : undefined,
         fromDevice: typeof request.fromDevice === 'string' && request.fromDevice ? request.fromDevice : undefined,
       })
     }
@@ -996,10 +1072,47 @@ export function apply(ctx, rawConfig) {
               },
             })
           }
+          // Inventory answers its own structured body: the page needs the list
+          // of local-path bundles plus which archives already exist remotely.
+          if (action === 'inventory') {
+            const active = configured()
+            try {
+              const state = await ensureDevice(await readState())
+              const local = await inventoryLocalBundles(ctx, active)
+              const uploaded = []
+              const remoteBundles = []
+              let remoteError = ''
+              if (active.baseUrl) {
+                try {
+                  const auth = await webdavAuth(ctx, active)
+                  for (const name of await listRemote(active, auth)) remoteBundles.push(name)
+                  for (const item of local) {
+                    const { response } = await dav(active, auth, 'HEAD', `bundles/${encodeURIComponent(item.name)}.json`)
+                    if (response.ok) uploaded.push(item.name)
+                  }
+                } catch (error) {
+                  remoteError = String(error?.message ?? error)
+                }
+              }
+              await trace(
+                `inventory: local=${local.map((item) => item.name).join(',') || 'none'} uploaded=${
+                  uploaded.join(',') || 'none'
+                } remote=${remoteError ? `error ${remoteError}` : 'ok'}`,
+              )
+              return json({
+                ok: true,
+                inventory: { deviceId: state.deviceId, local, uploaded, remoteBundles, remoteError, baseUrl: active.baseUrl },
+              })
+            } catch (error) {
+              return json({ ok: false, error: String(error?.message ?? error) })
+            }
+          }
           const payload = {
             action,
             confirmSecrets: url.searchParams.get('confirmSecrets') === '1',
             installLocalBundles: url.searchParams.get('installLocalBundles') === '1',
+            includeLocalBundles: splitList(url.searchParams.get('localBundles')),
+            localBundles: splitList(url.searchParams.get('localBundles')),
             fromDevice: url.searchParams.get('fromDevice') || undefined,
           }
           lastStatus = { kind: 'running', at: new Date().toISOString(), text: `正在执行 ${action}` }
