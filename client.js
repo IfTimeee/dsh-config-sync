@@ -96,19 +96,19 @@ window.__ModuleLoader__.load({
       return ctx.remote?.settings ?? ctx.get?.('remote.settings')
     }
 
-    async function bridgeGet() {
-      const response = await fetch(BRIDGE, {
-        headers: { accept: 'application/json', 'x-config-sync': '1' },
-      })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      return response.json()
+    function bridgeUrl(params) {
+      const url = new URL(BRIDGE, location.origin)
+      for (const [key, value] of Object.entries(params ?? {})) {
+        if (value === undefined || value === null || value === false) continue
+        url.searchParams.set(key, value === true ? '1' : String(value))
+      }
+      return `${url.pathname}${url.search}`
     }
 
-    async function bridgePost(body) {
-      const response = await fetch(BRIDGE, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-config-sync': '1' },
-        body: JSON.stringify(body),
+    async function bridgeCall(params) {
+      const response = await fetch(bridgeUrl(params), {
+        headers: { accept: 'application/json', 'x-config-sync': '1' },
+        cache: 'no-store',
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       return response.json()
@@ -231,7 +231,7 @@ window.__ModuleLoader__.load({
 
           const loadStatus = React.useCallback(async () => {
             try {
-              const body = await bridgeGet()
+              const body = await bridgeCall({})
               if (body?.status) setStatus(body.status)
             } catch {
               // Keep the last known status when the bridge is briefly unavailable.
@@ -272,7 +272,7 @@ window.__ModuleLoader__.load({
               setBusy(true)
               setError('')
               try {
-                const body = await bridgePost({ action, confirmSecrets: confirmed, ...extra })
+                const body = await bridgeCall({ action, confirmSecrets: confirmed, ...extra })
                 if (body?.status) setStatus(body.status)
                 void loadStatus()
               } catch (cause) {

@@ -949,21 +949,32 @@ export function apply(ctx, rawConfig) {
         path: '/config-sync',
         resource: async (request) => {
           // DSH's connection check refuses unauthenticated peers before any
-          // route runs. The custom header also blocks cross-origin callers that
-          // would otherwise reach a loopback listener; an Origin naming this
-          // host is accepted when a carrier drops unknown headers.
+          // route runs. The custom header blocks cross-origin callers that
+          // could otherwise reach a loopback listener, and Sec-Fetch-Site
+          // rejects a cross-site caller that cannot set that header.
           const marker = request.headers.get('x-config-sync')
+          const fetchSite = request.headers.get('sec-fetch-site')
           const origin = request.headers.get('origin')
           const host = request.headers.get('host')
           const sameOrigin = origin === null || origin === `http://${host}` || origin === `https://${host}`
           if (marker !== '1' && !sameOrigin) return json({ error: 'forbidden' }, 403)
+          if (fetchSite !== null && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+            return json({ error: 'cross-site' }, 403)
+          }
           if (!bridgeSeen) {
             bridgeSeen = true
             void trace(
-              `first request: ${request.method} marker=${marker ?? 'none'} origin=${origin ?? 'none'} host=${host ?? 'none'}`,
+              `first request: ${request.method} marker=${marker ?? 'none'} origin=${origin ?? 'none'} host=${host ?? 'none'} site=${fetchSite ?? 'none'}`,
             )
           }
-          if (request.method === 'GET') {
+          // Resource routes answer GET/HEAD only, so an action travels as query
+          // parameters instead of a POST body.
+          if (request.method !== 'GET' && request.method !== 'HEAD') {
+            return json({ error: 'method-not-allowed' }, 405)
+          }
+          const url = new URL(request.url)
+          const action = url.searchParams.get('action')
+          if (!action) {
             const active = configured()
             return json({
               status: lastStatus,
@@ -976,17 +987,15 @@ export function apply(ctx, rawConfig) {
               },
             })
           }
-          if (request.method !== 'POST') return json({ error: 'method-not-allowed' }, 405)
-          let payload
-          try {
-            payload = await request.json()
-          } catch {
-            return json({ error: 'invalid-json' }, 400)
+          const payload = {
+            action,
+            confirmSecrets: url.searchParams.get('confirmSecrets') === '1',
+            installLocalBundles: url.searchParams.get('installLocalBundles') === '1',
+            fromDevice: url.searchParams.get('fromDevice') || undefined,
           }
-          const action = typeof payload?.action === 'string' ? payload.action : 'status'
           lastStatus = { kind: 'running', at: new Date().toISOString(), text: `正在执行 ${action}` }
           try {
-            const text = await runRequest({ ...payload, action })
+            const text = await runRequest(payload)
             lastStatus = { kind: 'ok', at: new Date().toISOString(), text }
             await trace(`finished ${action}`)
             return json({ ok: true, status: lastStatus })
