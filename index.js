@@ -108,6 +108,64 @@ function digest(value) {
   return createHash('sha256').update(stableJson(value)).digest('hex').slice(0, 16)
 }
 
+/**
+ * `ChangeResult` carries the real cause in `error.diagnostic` and
+ * `packageResult`; the bare `operation-error` code alone says nothing about
+ * why an install failed on another machine.
+ */
+function changeDetail(change) {
+  const parts = []
+  if (typeof change?.error?.code === 'string') parts.push(change.error.code)
+  if (typeof change?.error?.diagnostic === 'string' && change.error.diagnostic.trim()) {
+    parts.push(change.error.diagnostic.trim())
+  }
+  const pkg = change?.packageResult
+  if (pkg) {
+    const bits = []
+    if (pkg.kind) bits.push(String(pkg.kind))
+    bits.push(`exit ${pkg.exitCode}`)
+    if (pkg.timedOut) bits.push('timeout')
+    parts.push(`pnpm ${bits.join(' ')}`)
+    if (pkg.logPath) parts.push(`日志 ${pkg.logPath}`)
+    const tail = String(pkg.output ?? '')
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .slice(-3)
+      .join(' / ')
+    if (tail) parts.push(tail)
+  }
+  if (Array.isArray(change?.warnings) && change.warnings.length > 0) parts.push(change.warnings.join('；'))
+  const text = parts.filter(Boolean).join('：')
+  return text.length > 400 ? `${text.slice(0, 400)}…` : text
+}
+
+/** A failing install is actionable only once the reason names the missing tool. */
+function changeHint(change) {
+  const kind = String(change?.packageResult?.kind ?? '')
+  const output = String(change?.packageResult?.output ?? '')
+  if (kind === 'pnpm-missing' || /spawn pnpm ENOENT|pnpm[^\n]*ENOENT/i.test(output)) {
+    return '这台机器找不到 pnpm：DSH 安装插件全部由 pnpm 执行。先 `npm i -g pnpm@11`（或 `corepack enable pnpm`），确认 `pnpm -v` 可用，再重启 dsh web 让新 PATH 生效。'
+  }
+  if (kind === 'network') return '网络问题：确认这台机器能访问 npm registry（或 git 仓库），公司网络常需要代理。'
+  if (kind === 'not-found' || kind === 'no-matching-version') return 'registry 上没有对应包或版本，检查包名与版本号。'
+  if (kind === 'timeout') return 'pnpm 超时：网络慢或依赖体积大，可重试。'
+  if (kind === 'permission') return '权限不足：检查 profile 目录与 pnpm store 的写权限。'
+  if (kind === 'disk-full') return '磁盘空间不足。'
+  return ''
+}
+
+function withHint(line, change) {
+  const hint = changeHint(change)
+  return hint ? `${line}\n      ↳ ${hint}` : line
+}
+
+function changeLine(prefix, change) {
+  const detail = changeDetail(change)
+  const line = `${prefix} ${change?.application ?? '?'}${detail ? `（${detail}）` : ''}`
+  return withHint(line, change)
+}
+
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -611,7 +669,7 @@ async function applyPlan(ctx, cfg, manifest, plan, options) {
             await fs.writeFile(destination, Buffer.from(file.data, 'base64'))
           }
           const change = await manager.installBundle(target, { enabled: bundle.enabled })
-          results.push(`${bundle.name}：本地安装 ${change.application}${change.error ? `（${change.error.code}）` : ''}`)
+          results.push(changeLine(`${bundle.name}：本地安装`, change))
           continue
         }
         if (bundle.kind === 'local') {
@@ -622,10 +680,10 @@ async function applyPlan(ctx, cfg, manifest, plan, options) {
         if (!installed) {
           const spec = bundle.kind === 'registry' && bundle.version ? `${bundle.name}@${bundle.version}` : bundle.spec
           const change = await manager.installBundle(spec, { enabled: bundle.enabled })
-          results.push(`${bundle.name}：安装 ${change.application}${change.error ? `（${change.error.code}）` : ''}`)
+          results.push(changeLine(`${bundle.name}：安装`, change))
         } else if (installed.enabled !== bundle.enabled) {
           const change = await manager.setBundleEnabled(bundle.name, bundle.enabled)
-          results.push(`${bundle.name}：${bundle.enabled ? '启用' : '禁用'} ${change.application}`)
+          results.push(changeLine(`${bundle.name}：${bundle.enabled ? '启用' : '禁用'}`, change))
         }
       } catch (error) {
         results.push(`${bundle.name}：失败 ${error.message}`)
@@ -639,7 +697,7 @@ async function applyPlan(ctx, cfg, manifest, plan, options) {
         const localRow = plugins.find((plugin) => plugin.patchId === row.id)
         if (localRow && localRow.enabled !== target.enabled) {
           const change = await manager.setPluginEnabled(localRow.entryId, target.enabled)
-          results.push(`配置行 ${row.id}：${target.enabled ? '启用' : '禁用'} ${change.application}`)
+          results.push(changeLine(`配置行 ${row.id}：${target.enabled ? '启用' : '禁用'}`, change))
         }
       } catch (error) {
         results.push(`配置行 ${row.id} 启停失败：${error.message}`)
@@ -959,8 +1017,13 @@ export function apply(ctx, rawConfig) {
         if (manifest.schema !== SCHEMA) return `远端快照版本 ${manifest.schema} 与本插件 ${SCHEMA} 不一致。`
         const plan = await buildPlan(ctx, active, manifest)
         const report = renderPlan(manifest, plan)
+        const localPending = plan.bundles.filter((item) => item.kind === 'local')
         if (!args.apply) {
-          return `${report}\n\n这是预览。确认后再次调用并传 apply: true${plan.credentials.length ? '（密钥还需 confirmSecrets: true）' : ''}。`
+          const extras = [
+            plan.credentials.length ? '密钥还需 confirmSecrets: true' : '',
+            localPending.length ? `本地插件还需 installLocalBundles: true（或 localBundles: [${localPending.map((item) => `"${item.name}"`).join(', ')}] 只装其中几个）` : '',
+          ].filter(Boolean)
+          return `${report}\n\n这是预览。确认后再次调用并传 apply: true${extras.length > 0 ? `（${extras.join('；')}）` : ''}。`
         }
         const results = await applyPlan(ctx, active, manifest, plan, {
           confirmSecrets: args.confirmSecrets === true,
