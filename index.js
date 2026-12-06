@@ -129,16 +129,30 @@ async function webdavAuth(ctx, cfg) {
 
 async function dav(cfg, auth, method, suffix, options = {}) {
   if (!cfg.baseUrl) throw new Error('尚未配置 WebDAV 地址：请先调用 config_sync_configure 设置 baseUrl')
-  const url = joinUrl(cfg.baseUrl, cfg.rootPath, suffix)
+  // `fromBase` addresses the collection itself (used to create it); every other
+  // request is relative to the sync collection.
+  let url = options.fromBase
+    ? joinUrl(cfg.baseUrl, suffix)
+    : joinUrl(cfg.baseUrl, cfg.rootPath, suffix)
+  if (options.trailingSlash === true && !url.endsWith('/')) url += '/'
   const headers = { 'User-Agent': USER_AGENT, ...(options.headers ?? {}) }
   if (auth) headers.Authorization = `Basic ${Buffer.from(`${auth.user}:${auth.password}`).toString('base64')}`
-  const response = await fetch(url, {
-    method,
-    headers,
-    body: options.body,
-    redirect: 'follow',
-    signal: AbortSignal.timeout(options.timeoutMs ?? cfg.timeoutMs),
-  })
+  let response
+  try {
+    response = await fetch(url, {
+      method,
+      headers,
+      body: options.body,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(options.timeoutMs ?? cfg.timeoutMs),
+    })
+  } catch (error) {
+    // Node reports transport failures as `fetch failed`; the cause carries the
+    // actual code (TLS, reset, DNS) that a user needs to fix the endpoint.
+    const cause = error?.cause
+    const detail = [cause?.code, cause?.message].filter(Boolean).join(' ')
+    throw new Error(`请求失败：${method} ${url}${detail ? `（${detail}）` : `（${error.message}）`}`)
+  }
   return { response, url }
 }
 
@@ -149,7 +163,10 @@ async function ensureRoot(cfg, auth) {
   let acc = ''
   for (const segment of segments) {
     acc = acc ? `${acc}/${segment}` : segment
-    const { response, url } = await dav(cfg, auth, 'MKCOL', acc)
+    // Some servers (nginx DAV with an aliased location) answer 409 for MKCOL
+    // without a trailing slash and 201 with it, so always create collections
+    // with one.
+    const { response, url } = await dav(cfg, auth, 'MKCOL', acc, { fromBase: true, trailingSlash: true })
     if (!EXISTS_STATUS.has(response.status)) {
       const detail = await response.text().catch(() => '')
       throw new Error(`创建 WebDAV 目录失败：${url} → HTTP ${response.status} ${detail.slice(0, 200)}`)
