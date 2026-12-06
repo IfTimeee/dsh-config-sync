@@ -95,6 +95,11 @@ dsh plugin --profile web add git+https://github.com/IfTimeee/dsh-config-sync.git
 
 **`Command failed with ENOENT: spawn pnpm ENOENT`** —— 不是仓库的问题，是执行安装的那个进程环境里找不到 `pnpm`。
 
+注意这两种情况不一样，很容易被混在一起：
+
+- **你在 shell 里能跑 `pnpm -v`**，但 `dsh web`（或桌面端进程）跑不起来 —— 那个进程的 `PATH` 里没有 pnpm 所在目录。本插件的失败提示会直接打印它实际使用的 `PATH` 和 `PNPM_HOME`，`config_sync_status` 也会显示 `PATH 中的 pnpm：<路径或未找到>`，照这两条加目录或设 `PNPM_HOME`，然后**重启 dsh**（不是刷新页面）。
+- **机器上根本没装 pnpm** —— 先装：`npm i -g pnpm@11` 或 `corepack enable pnpm`。
+
 DSH Desktop 自带 pnpm 运行时（本机实测 11.28.5，位于 `$DSH_HOME/dsh-runtimes/.../pnpm`），安装插件时用它，不依赖 PATH；而 npm 安装的 `dsh` CLI、DSH 的终端面板、以及服务器/安卓设备可能没有。本机 PATH 上的 pnpm 是 11.21.0，与自带运行时不是同一个。
 
 按环境选一种：

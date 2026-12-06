@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { homedir, hostname } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, resolve, delimiter } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
@@ -9,7 +9,7 @@ export const name = 'dsh-config-sync'
 export const inject = ['tools']
 
 const SCHEMA = 1
-const VERSION = '0.3.3'
+const VERSION = '0.3.4'
 const USER_AGENT = `dsh-config-sync/${VERSION}`
 const OPEN_UI_TIMER_MS = 800
 const DEFAULT_ROWS = ['llm-pi-ai', 'dsh-llm-openai-completions', 'agent-preset-registry']
@@ -105,6 +105,27 @@ function stableJson(value) {
   return JSON.stringify(value)
 }
 
+/** Where this process could look for pnpm, and what it found there. */
+async function locatePnpm() {
+  const names = process.platform === 'win32' ? ['pnpm.cmd', 'pnpm.exe', 'pnpm'] : ['pnpm']
+  const dirs = []
+  if (process.env.PNPM_HOME) dirs.push(process.env.PNPM_HOME)
+  for (const dir of String(process.env.PATH ?? '').split(delimiter)) {
+    if (dir) dirs.push(dir)
+  }
+  for (const dir of dirs) {
+    for (const name of names) {
+      try {
+        const stat = await fs.stat(join(dir, name))
+        if (stat.isFile()) return { path: join(dir, name), dirs }
+      } catch {
+        // A missing candidate just means the next directory is tried.
+      }
+    }
+  }
+  return { path: null, dirs }
+}
+
 function digest(value) {
   return createHash('sha256').update(stableJson(value)).digest('hex').slice(0, 16)
 }
@@ -146,7 +167,9 @@ function changeHint(change) {
   const kind = String(change?.packageResult?.kind ?? '')
   const output = String(change?.packageResult?.output ?? '')
   if (kind === 'pnpm-missing' || /spawn pnpm ENOENT|pnpm[^\n]*ENOENT/i.test(output)) {
-    return '这台机器找不到 pnpm：DSH 安装插件全部由 pnpm 执行。先 `npm i -g pnpm@11`（或 `corepack enable pnpm`），确认 `pnpm -v` 可用，再重启 dsh web 让新 PATH 生效。'
+    const path = String(process.env.PATH ?? '（空）')
+    const home = process.env.PNPM_HOME ? `PNPM_HOME=${process.env.PNPM_HOME}` : 'PNPM_HOME 未设置'
+    return `这台机器上跑 dsh 的进程找不到 pnpm（你 shell 里能跑不代表它也能）：DSH 安装插件全部由 pnpm 执行。它实际用的 PATH=${path}；${home}。把 pnpm 所在目录加进这个 PATH（或设 PNPM_HOME 指向它），再重启 dsh web，只重开页面不会生效。`
   }
   if (kind === 'network') return '网络问题：确认这台机器能访问 npm registry（或 git 仓库），公司网络常需要代理。'
   if (kind === 'not-found' || kind === 'no-matching-version') return 'registry 上没有对应包或版本，检查包名与版本号。'
@@ -796,6 +819,10 @@ export function apply(ctx, rawConfig) {
       const state = await ensureDevice(await readState())
       lines.push(`设备 ID：${state.deviceId}`)
       lines.push(`插件版本：${VERSION}（Host 半；设置页显示的 Host 版本与它不同，说明 dsh 没重启）`)
+      const pnpm = await locatePnpm()
+      lines.push(
+        `PATH 中的 pnpm：${pnpm.path ?? '未找到（插件安装会失败；桌面端可能改用自带运行时，此值仅供参考）'}`,
+      )
       lines.push(`WebDAV：${active.baseUrl || '（未配置）'} → ${active.rootPath}${active.username ? `（用户 ${active.username}）` : '（匿名）'}`)
       const credentials = ctx.get('credentials')
       const password = credentials ? await credentials.describe(active.passwordRef).catch(() => null) : null
