@@ -72,3 +72,8 @@ node test/webdav-server.js        # 监听 http://127.0.0.1:8765
 
 然后 `config_sync_configure({ baseUrl: "http://127.0.0.1:8765" })`，走一遍推送、预览与拉取。它只实现 MKCOL / PROPFIND / PUT / GET / DELETE，数据在内存里，进程结束即丢。
 
+## 许可证
+
+[MIT](LICENSE)
+
+
