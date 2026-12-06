@@ -900,9 +900,8 @@ export function apply(ctx, rawConfig) {
   // resource. Host-side configuration writes are refused as nested HMR
   // transactions when they start inside a plugin's own activation or timeout
   // context, while an inbound HTTP request runs in the server's context.
-  const webServer = ctx.get('webServer')
-  let bridgeToken = null
   let lastStatus = { kind: 'idle', at: new Date().toISOString(), text: '' }
+  let bridgeSeen = false
 
   const json = (value, status = 200) =>
     new Response(JSON.stringify(value), {
@@ -940,21 +939,30 @@ export function apply(ctx, rawConfig) {
     return handlers.config_sync_status({ verbose: request.verbose === true })
   }
 
-  if (webServer) {
-    bridgeToken = randomBytes(16).toString('hex')
-    ctx.effect(() =>
-      webServer.tapIndex((html) => {
-        const tag = `<script>window.__DSH_CONFIG_SYNC__=${JSON.stringify({ token: bridgeToken })}</script>`
-        return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `${tag}</head>`) : `${tag}${html}`
-      }),
-    )
-    ctx.effect(() =>
-      webServer.register({
+  // The webserver can mount after this plugin, so wait for it instead of
+  // probing the root context once during activation.
+  ctx.inject(['webServer'], (scope) => {
+    scope.effect(() => {
+      void trace('bridge route registered')
+      return scope.webServer.register({
         kind: 'prefix',
         path: '/config-sync',
         resource: async (request) => {
-          const url = new URL(request.url)
-          if (url.searchParams.get('token') !== bridgeToken) return json({ error: 'forbidden' }, 403)
+          // DSH's connection check refuses unauthenticated peers before any
+          // route runs. The custom header also blocks cross-origin callers that
+          // would otherwise reach a loopback listener; an Origin naming this
+          // host is accepted when a carrier drops unknown headers.
+          const marker = request.headers.get('x-config-sync')
+          const origin = request.headers.get('origin')
+          const host = request.headers.get('host')
+          const sameOrigin = origin === null || origin === `http://${host}` || origin === `https://${host}`
+          if (marker !== '1' && !sameOrigin) return json({ error: 'forbidden' }, 403)
+          if (!bridgeSeen) {
+            bridgeSeen = true
+            void trace(
+              `first request: ${request.method} marker=${marker ?? 'none'} origin=${origin ?? 'none'} host=${host ?? 'none'}`,
+            )
+          }
           if (request.method === 'GET') {
             const active = configured()
             return json({
@@ -988,9 +996,7 @@ export function apply(ctx, rawConfig) {
             return json({ ok: false, status: lastStatus })
           }
         },
-      }),
-    )
-  } else {
-    void trace('webServer service unavailable; the settings page cannot run actions')
-  }
+      })
+    })
+  })
 }

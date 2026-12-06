@@ -36,7 +36,7 @@ window.__ModuleLoader__.load({
         running: '执行中…',
         saved: '已保存',
         noRemote: '当前页面拿不到 settings Remote，无法读写插件配置。',
-        noBridge: '当前页面没有拿到桥接令牌，请刷新页面后重试。',
+        noBridge: '页面访问本地桥接接口被拒绝（HTTP 403）。请刷新页面；若持续出现，说明路由没有注册上。',
         missing: '插件配置行还没挂载（插件未激活）。',
         busy: '正在执行，请稍候…',
         empty: '未配置',
@@ -67,7 +67,7 @@ window.__ModuleLoader__.load({
         running: 'Running…',
         saved: 'Saved',
         noRemote: 'This page cannot reach the settings Remote, so the plugin configuration is unavailable.',
-        noBridge: 'This page has no bridge token; refresh the page and try again.',
+        noBridge: 'The local bridge refused the page (HTTP 403). Refresh the page; if it persists, the route is not registered.',
         missing: 'The plugin config row is not mounted (plugin inactive).',
         busy: 'Working, please wait…',
         empty: 'not configured',
@@ -96,26 +96,18 @@ window.__ModuleLoader__.load({
       return ctx.remote?.settings ?? ctx.get?.('remote.settings')
     }
 
-    function bridgeToken() {
-      return globalThis.__DSH_CONFIG_SYNC__?.token ?? ''
-    }
-
     async function bridgeGet() {
-      const token = bridgeToken()
-      if (!token) throw new Error('no-bridge')
-      const response = await fetch(`${BRIDGE}?token=${encodeURIComponent(token)}`, {
-        headers: { accept: 'application/json' },
+      const response = await fetch(BRIDGE, {
+        headers: { accept: 'application/json', 'x-config-sync': '1' },
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       return response.json()
     }
 
     async function bridgePost(body) {
-      const token = bridgeToken()
-      if (!token) throw new Error('no-bridge')
-      const response = await fetch(`${BRIDGE}?token=${encodeURIComponent(token)}`, {
+      const response = await fetch(BRIDGE, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-config-sync': '1' },
         body: JSON.stringify(body),
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
@@ -157,9 +149,10 @@ window.__ModuleLoader__.load({
         padding: '7px 14px',
         borderRadius: '8px',
         border: '1px solid var(--dsw-alias-brand-primary)',
-        background: 'var(--dsw-alias-brand-primary)',
-        color: '#fff',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        color: 'var(--dsw-alias-brand-primary)',
         fontSize: '13px',
+        fontWeight: 600,
         cursor: 'pointer',
       },
       check: { display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '13px', marginTop: '10px' },
@@ -237,12 +230,11 @@ window.__ModuleLoader__.load({
           }, [dirty, t])
 
           const loadStatus = React.useCallback(async () => {
-            if (!bridgeToken()) return
             try {
               const body = await bridgeGet()
               if (body?.status) setStatus(body.status)
             } catch {
-              // A page without the bridge keeps showing the last known status.
+              // Keep the last known status when the bridge is briefly unavailable.
             }
           }, [])
 
@@ -280,13 +272,12 @@ window.__ModuleLoader__.load({
               setBusy(true)
               setError('')
               try {
-                if (!bridgeToken()) throw new Error(t('noBridge'))
                 const body = await bridgePost({ action, confirmSecrets: confirmed, ...extra })
                 if (body?.status) setStatus(body.status)
                 void loadStatus()
               } catch (cause) {
                 const message = String(cause?.message ?? cause)
-                setError(message === 'no-bridge' ? t('noBridge') : message)
+                setError(message.includes('403') ? t('noBridge') : message)
               } finally {
                 setBusy(false)
               }
