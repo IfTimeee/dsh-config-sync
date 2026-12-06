@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "配置同步（WebDAV）",
+    "description": "通过 WebDAV 在多个 DSH 设备间手动推送和拉取 profile 配置：模型提供商、Agent 预设及其声明 bundle、插件清单，以及需要二次确认的 API 密钥。"
+  }
+}

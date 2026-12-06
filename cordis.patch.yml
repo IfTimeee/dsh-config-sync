@@ -1,0 +1,19 @@
+# Profile bundle for the WebDAV config-sync plugin.
+# The row config below is the shipped default; config_sync_configure rewrites the
+# profile-level override through the config editor, so this file stays untouched.
+- insert:
+    - id: dsh-config-sync
+      name: '@local/dsh-config-sync'
+      config:
+        baseUrl: ''
+        rootPath: /dsh-config-sync
+        username: ''
+        passwordRef: DSH_SYNC_WEBDAV_PASSWORD
+        passphraseRef: DSH_SYNC_PASSPHRASE
+        rows:
+          - llm-pi-ai
+          - dsh-llm-openai-completions
+          - agent-preset-registry
+        secretRefs: []
+        includeSecrets: false
+        deviceLabel: ''

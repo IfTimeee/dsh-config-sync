@@ -1,0 +1,831 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto'
+import { promises as fs } from 'node:fs'
+import { homedir, hostname } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+
+export const name = 'dsh-config-sync'
+export const inject = ['tools']
+
+const SCHEMA = 1
+const USER_AGENT = 'dsh-config-sync/0.1.0'
+const DEFAULT_ROWS = ['llm-pi-ai', 'dsh-llm-openai-completions', 'agent-preset-registry']
+const SKIP_DIRS = new Set(['node_modules', '.git', '.pnpm', 'dist-cache'])
+
+function defaultConfig(raw) {
+  const c = raw && typeof raw === 'object' ? raw : {}
+  const text = (value, fallback) => (typeof value === 'string' && value.trim() ? value.trim() : fallback)
+  return {
+    baseUrl: text(c.baseUrl, ''),
+    rootPath: text(c.rootPath, '/dsh-config-sync'),
+    username: text(c.username, ''),
+    passwordRef: text(c.passwordRef, 'DSH_SYNC_WEBDAV_PASSWORD'),
+    passphraseRef: text(c.passphraseRef, 'DSH_SYNC_PASSPHRASE'),
+    rows: Array.isArray(c.rows) && c.rows.length ? c.rows.filter((row) => typeof row === 'string') : DEFAULT_ROWS,
+    secretRefs: Array.isArray(c.secretRefs) ? c.secretRefs.filter((row) => typeof row === 'string') : [],
+    includeSecrets: c.includeSecrets === true,
+    deviceLabel: typeof c.deviceLabel === 'string' ? c.deviceLabel : '',
+    timeoutMs: Number.isFinite(c.timeoutMs) && c.timeoutMs >= 1000 ? c.timeoutMs : 20000,
+    maxBundleBytes: Number.isFinite(c.maxBundleBytes) && c.maxBundleBytes > 0 ? c.maxBundleBytes : 8 * 1024 * 1024,
+  }
+}
+
+function homeDir() {
+  return process.env.DSH_HOME || join(homedir(), '.dsh')
+}
+
+function profileDir() {
+  if (process.env.DSH_PROFILE_DIR) return process.env.DSH_PROFILE_DIR
+  return join(homeDir(), 'profiles', process.env.DSH_PROFILE || 'desktop')
+}
+
+function stateDir() {
+  return join(homeDir(), 'dsh-config-sync')
+}
+
+function stateFile() {
+  return join(stateDir(), 'state.json')
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(',')}]`
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).sort()
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+function digest(value) {
+  return createHash('sha256').update(stableJson(value)).digest('hex').slice(0, 16)
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * Resolve the profile patch id of a Loader entry. Entries addressed through the
+ * root Include report their row id in `options.id`; the composed path may carry
+ * an `include:` prefix on `id`, which is never part of a patch row id.
+ */
+function rowId(entry) {
+  if (!entry) return undefined
+  const raw = typeof entry.options?.id === 'string' ? entry.options.id : typeof entry.id === 'string' ? entry.id : undefined
+  return raw === undefined ? undefined : raw.replace(/^include:/, '')
+}
+
+function mergeConfig(inherited, override) {
+  if (!isPlainObject(inherited)) return structuredClone(override ?? {})
+  if (!isPlainObject(override)) return structuredClone(inherited)
+  const next = structuredClone(inherited)
+  for (const [key, value] of Object.entries(override)) {
+    next[key] = isPlainObject(value) && isPlainObject(next[key]) ? mergeConfig(next[key], value) : structuredClone(value)
+  }
+  return next
+}
+
+async function readState() {
+  try {
+    const parsed = JSON.parse(await fs.readFile(stateFile(), 'utf8'))
+    return isPlainObject(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+async function writeState(state) {
+  await fs.mkdir(stateDir(), { recursive: true })
+  await fs.writeFile(stateFile(), `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+}
+
+async function ensureDevice(state) {
+  if (typeof state.deviceId === 'string' && state.deviceId) return state
+  const next = { ...state, deviceId: randomUUID(), createdAt: state.createdAt ?? new Date().toISOString() }
+  await writeState(next)
+  return next
+}
+
+function joinUrl(baseUrl, ...parts) {
+  const base = String(baseUrl).replace(/\/+$/, '')
+  const tail = parts
+    .filter((part) => typeof part === 'string' && part.length > 0)
+    .map((part) => String(part).replace(/^\/+|\/+$/g, ''))
+    .filter((part) => part.length > 0)
+    .join('/')
+  return tail ? `${base}/${tail}` : base
+}
+
+async function webdavAuth(ctx, cfg) {
+  if (!cfg.username) return null
+  const credentials = ctx.get('credentials')
+  if (!credentials) throw new Error('credentials 服务不可用，无法读取 WebDAV 口令')
+  const resolved = await credentials.resolve(cfg.passwordRef)
+  if (!resolved || typeof resolved.value !== 'string' || !resolved.value) {
+    throw new Error(`未找到 WebDAV 口令：请在 $DSH_HOME/.credentials.yaml 的 refs 下添加 ${cfg.passwordRef}`)
+  }
+  return { user: cfg.username, password: resolved.value }
+}
+
+async function dav(cfg, auth, method, suffix, options = {}) {
+  if (!cfg.baseUrl) throw new Error('尚未配置 WebDAV 地址：请先调用 config_sync_configure 设置 baseUrl')
+  const url = joinUrl(cfg.baseUrl, cfg.rootPath, suffix)
+  const headers = { 'User-Agent': USER_AGENT, ...(options.headers ?? {}) }
+  if (auth) headers.Authorization = `Basic ${Buffer.from(`${auth.user}:${auth.password}`).toString('base64')}`
+  const response = await fetch(url, {
+    method,
+    headers,
+    body: options.body,
+    redirect: 'follow',
+    signal: AbortSignal.timeout(options.timeoutMs ?? cfg.timeoutMs),
+  })
+  return { response, url }
+}
+
+const EXISTS_STATUS = new Set([200, 201, 204, 301, 302, 405, 403])
+
+async function ensureRoot(cfg, auth) {
+  const segments = cfg.rootPath.split('/').filter(Boolean)
+  let acc = ''
+  for (const segment of segments) {
+    acc = acc ? `${acc}/${segment}` : segment
+    const { response, url } = await dav(cfg, auth, 'MKCOL', acc)
+    if (!EXISTS_STATUS.has(response.status)) {
+      const detail = await response.text().catch(() => '')
+      throw new Error(`创建 WebDAV 目录失败：${url} → HTTP ${response.status} ${detail.slice(0, 200)}`)
+    }
+  }
+}
+
+async function listRemote(cfg, auth) {
+  const body = '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>'
+  const { response, url } = await dav(cfg, auth, 'PROPFIND', '', { headers: { Depth: '1', 'Content-Type': 'application/xml; charset=utf-8' }, body })
+  if (response.status === 404) return []
+  if (response.status !== 207 && response.status !== 200) {
+    const detail = await response.text().catch(() => '')
+    throw new Error(`列目录失败：${url} → HTTP ${response.status} ${detail.slice(0, 200)}`)
+  }
+  const xml = await response.text()
+  const names = new Set()
+  for (const match of xml.matchAll(/<[^>]*href[^>]*>([^<]+)</gi)) {
+    const raw = match[1].trim()
+    if (!raw) continue
+    const path = decodeURIComponent(raw.replace(/\/+$/, ''))
+    const base = path.split('/').filter(Boolean).pop()
+    if (base) names.add(base)
+  }
+  return [...names].sort()
+}
+
+async function getText(cfg, auth, suffix) {
+  const { response, url } = await dav(cfg, auth, 'GET', suffix)
+  if (response.status === 404) return null
+  if (!response.ok) throw new Error(`读取失败：${url} → HTTP ${response.status}`)
+  return response.text()
+}
+
+async function putJson(cfg, auth, suffix, value) {
+  const body = `${JSON.stringify(value, null, 2)}\n`
+  const { response, url } = await dav(cfg, auth, 'PUT', suffix, {
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    body,
+  })
+  if (!response.ok && response.status !== 201 && response.status !== 204) {
+    const detail = await response.text().catch(() => '')
+    throw new Error(`写入失败：${url} → HTTP ${response.status} ${detail.slice(0, 200)}`)
+  }
+}
+
+function targetRows(ctx, cfg) {
+  const rows = new Set(cfg.rows)
+  try {
+    const llm = ctx.get('llm')
+    for (const provider of llm?.listConfigurableProviders?.() ?? []) {
+      if (typeof provider?.settingsNs === 'string' && provider.settingsNs) rows.add(provider.settingsNs)
+    }
+  } catch {
+    // The optional llm service is absent in some compositions; configured rows still apply.
+  }
+  return rows
+}
+
+function collectApiKeyRefs(value, into) {
+  if (Array.isArray(value)) {
+    for (const item of value) collectApiKeyRefs(item, into)
+    return
+  }
+  if (!isPlainObject(value)) return
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'apiKeyEnv' && typeof child === 'string' && child) into.add(child)
+    else collectApiKeyRefs(child, into)
+  }
+}
+
+function classifyBundle(bundle) {
+  const spec = typeof bundle.installTarget?.spec === 'string' ? bundle.installTarget.spec : ''
+  if (/^(link:|file:)/.test(spec) || isAbsolute(spec) || /^[A-Za-z]:[\\/]/.test(spec)) return 'local'
+  if (/^(git\+|git:|github:|ssh:|https?:)/.test(spec)) return 'git'
+  return 'registry'
+}
+
+async function collectSnapshot(ctx, cfg) {
+  const editor = ctx.get('configEditor')
+  if (!editor) throw new Error('configEditor 服务不可用，无法读取 profile 配置')
+  const manager = ctx.get('pluginManager')
+  const wanted = targetRows(ctx, cfg)
+  const plugins = manager ? await manager.listPlugins() : []
+  const enabledByPatchId = new Map(plugins.map((plugin) => [plugin.patchId, plugin.enabled]))
+  const rows = {}
+  for (const { entry, inherited, override } of editor.configuration()) {
+    const id = rowId(entry)
+    if (typeof id !== 'string' || !wanted.has(id)) continue
+    const current = structuredClone(override ?? {})
+    const enabled = enabledByPatchId.get(id) ?? true
+    // An empty override with an enabled row carries nothing portable; a disabled
+    // row does, because that decision lives only in this profile.
+    if (Object.keys(current).length === 0 && enabled) continue
+    const effective = mergeConfig(structuredClone(inherited ?? {}), current)
+    rows[id] = {
+      override: current,
+      effective,
+      enabled,
+      inheritedDigest: digest(inherited ?? {}),
+    }
+  }
+  const localDirs = await localBundleDirs()
+  const bundles = []
+  if (manager) {
+    for (const bundle of await manager.listBundles()) {
+      if (!bundle.installed) continue
+      if (bundle.official === true) continue
+      if (bundle.availability !== 'profile') continue
+      // The sync plugin bootstraps itself; it must never be installed by a pull.
+      if (bundle.name === '@local/dsh-config-sync') continue
+      const localDir = localDirs.get(bundle.name)
+      bundles.push({
+        name: bundle.name,
+        version: bundle.version ?? null,
+        enabled: bundle.enabled === true,
+        spec: localDir ?? bundle.installTarget?.spec ?? bundle.source ?? bundle.name,
+        kind: localDir ? 'local' : classifyBundle(bundle),
+      })
+    }
+  }
+  let presets = []
+  try {
+    const presetService = ctx.get('agentPresets')
+    if (presetService) {
+      presets = (await presetService.list()).map((preset) => ({
+        id: preset.id,
+        name: preset.name ?? null,
+        description: preset.description ?? null,
+        order: preset.order ?? null,
+      }))
+    }
+  } catch {
+    presets = []
+  }
+  const refs = new Set(cfg.secretRefs)
+  for (const row of Object.values(rows)) collectApiKeyRefs(row.effective, refs)
+  return { rows, bundles: bundles.sort((a, b) => a.name.localeCompare(b.name)), presets, refs: [...refs].sort() }
+}
+
+function encryptJson(value, passphrase) {
+  const salt = randomBytes(16)
+  const iv = randomBytes(12)
+  const key = scryptSync(passphrase, salt, 32)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const data = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()])
+  return {
+    alg: 'scrypt-aes-256-gcm',
+    salt: salt.toString('base64'),
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    data: data.toString('base64'),
+  }
+}
+
+function decryptJson(envelope, passphrase) {
+  if (!isPlainObject(envelope) || envelope.alg !== 'scrypt-aes-256-gcm') throw new Error('未知的密钥信封格式')
+  const key = scryptSync(passphrase, Buffer.from(envelope.salt, 'base64'), 32)
+  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(envelope.iv, 'base64'))
+  decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'))
+  const text = Buffer.concat([decipher.update(Buffer.from(envelope.data, 'base64')), decipher.final()]).toString('utf8')
+  return JSON.parse(text)
+}
+
+async function resolvePassphrase(ctx, cfg) {
+  const credentials = ctx.get('credentials')
+  if (!credentials) throw new Error('credentials 服务不可用，无法读取同步口令')
+  const resolved = await credentials.resolve(cfg.passphraseRef)
+  if (!resolved || typeof resolved.value !== 'string' || resolved.value.length < 8) {
+    throw new Error(`未找到同步口令（至少 8 位）：请在 $DSH_HOME/.credentials.yaml 的 refs 下添加 ${cfg.passphraseRef}`)
+  }
+  return resolved.value
+}
+
+async function archiveBundle(dir, maxBytes) {
+  const files = []
+  let bytes = 0
+  const walk = async (current, prefix) => {
+    const entries = await fs.readdir(current, { withFileTypes: true })
+    for (const entry of entries) {
+      if (files.length > 2000) throw new Error('本地插件文件过多，拒绝打包')
+      const absolute = join(current, entry.name)
+      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue
+        await walk(absolute, relativePath)
+        continue
+      }
+      if (!entry.isFile()) continue
+      const data = await fs.readFile(absolute)
+      bytes += data.byteLength
+      if (bytes > maxBytes) throw new Error(`本地插件超过大小上限 ${maxBytes} 字节`)
+      files.push({ path: relativePath, data: data.toString('base64') })
+    }
+  }
+  await walk(dir, '')
+  return { files }
+}
+
+async function localBundleDirs() {
+  const manifestPath = join(profileDir(), 'package.json')
+  let manifest
+  try {
+    manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'))
+  } catch {
+    return new Map()
+  }
+  const result = new Map()
+  const dependencies = { ...(manifest.dependencies ?? {}), ...(manifest.devDependencies ?? {}) }
+  for (const [dependency, spec] of Object.entries(dependencies)) {
+    if (typeof spec !== 'string') continue
+    if (!/^(link:|file:)/.test(spec)) continue
+    const target = spec.replace(/^(link:|file:)/, '')
+    result.set(dependency, isAbsolute(target) ? target : resolve(profileDir(), target))
+  }
+  return result
+}
+
+function renderPlan(manifest, plan) {
+  const lines = []
+  lines.push(`远端快照：设备 ${manifest.deviceId}（${manifest.deviceLabel ?? '未命名'}），创建于 ${manifest.createdAt}`)
+  if (plan.rows.length === 0 && plan.bundles.length === 0 && plan.credentials.length === 0) {
+    lines.push('本地已与远端一致，无需应用。')
+  }
+  if (plan.rows.length) {
+    lines.push('配置行：')
+    for (const row of plan.rows) lines.push(`  - ${row.id}：${row.note}${row.conflict ? '（冲突，已跳过）' : ''}`)
+  }
+  if (plan.bundles.length) {
+    lines.push('插件 bundle：')
+    for (const item of plan.bundles) lines.push(`  - ${item.name}@${item.version ?? '?'}：${item.note}`)
+  }
+  if (plan.credentials.length) {
+    lines.push(`密钥：${plan.credentials.length} 个待写入（需 confirmSecrets: true 才会执行）`)
+    for (const ref of plan.credentials) lines.push(`  - ${ref}`)
+  }
+  if (plan.blocked.length) {
+    lines.push('未处理：')
+    for (const note of plan.blocked) lines.push(`  - ${note}`)
+  }
+  return lines.join('\n')
+}
+
+async function buildPlan(ctx, cfg, manifest) {
+  const editor = ctx.get('configEditor')
+  if (!editor) throw new Error('configEditor 服务不可用')
+  const manager = ctx.get('pluginManager')
+  const state = await ensureDevice(await readState())
+  const base = state.base ?? null
+  const rows = []
+  const bundles = []
+  const blocked = []
+  const wanted = targetRows(ctx, cfg)
+  const local = new Map(editor.configuration().map(({ entry, override }) => [rowId(entry), structuredClone(override ?? {})]))
+  for (const [id, remote] of Object.entries(manifest.rows ?? {})) {
+    if (!wanted.has(id)) {
+      // Remote rows outside this device's sync list are reported, never applied.
+      blocked.push(`远端有配置行 ${id}，不在本设备的同步范围内（可在 config_sync_configure 的 rows 中加入）`)
+      continue
+    }
+    if (!local.has(id)) {
+      blocked.push(`远端有配置行 ${id}，本地没有对应条目（可能缺少声明它的 bundle）`)
+      continue
+    }
+    const localOverride = local.get(id) ?? {}
+    if (digest(localOverride) === digest(remote.override ?? {})) continue
+    const localChanged = base?.rows?.[id] !== undefined && base.rows[id] !== digest(localOverride)
+    const remoteChanged = base?.rows?.[id] !== undefined && base.rows[id] !== digest(remote.override ?? {})
+    const conflict = Boolean(localChanged && remoteChanged)
+    rows.push({ id, conflict, note: conflict ? '本地和远端都改过' : '远端覆盖本地' })
+  }
+  if (manager) {
+    const installed = new Map((await manager.listBundles()).filter((bundle) => bundle.installed).map((bundle) => [bundle.name, bundle]))
+    for (const remote of manifest.bundles ?? []) {
+      const local = installed.get(remote.name)
+      if (!local) {
+        if (remote.kind === 'local') bundles.push({ ...remote, note: '本地缺少该本地路径插件，需要安装包内容（installLocalBundles）' })
+        else bundles.push({ ...remote, note: `本地未安装，将按 ${remote.spec} 安装` })
+        continue
+      }
+      if (local.version && remote.version && local.version !== remote.version) {
+        blocked.push(`${remote.name}：本地 ${local.version}，远端 ${remote.version}（不自动升降级）`)
+        continue
+      }
+      if (local.enabled !== remote.enabled) bundles.push({ ...remote, note: remote.enabled ? '本地已禁用，将启用' : '本地已启用，将禁用' })
+    }
+  } else {
+    blocked.push('pluginManager 服务不可用，跳过插件清单')
+  }
+  const credentials = []
+  if (manifest.secrets === true) {
+    const passphrase = await resolvePassphrase(ctx, cfg).catch((error) => ({ error }))
+    if (passphrase && typeof passphrase === 'object' && passphrase.error) {
+      blocked.push(`密钥文件存在，但${passphrase.error.message}`)
+    } else {
+      const text = await getText(cfg, await webdavAuth(ctx, cfg), `secrets-${manifest.deviceId}.json.enc`)
+      if (text) {
+        try {
+          const envelope = JSON.parse(text)
+          const decrypted = decryptJson(envelope, passphrase)
+          credentials.push(...Object.keys(decrypted.refs ?? {}))
+        } catch (error) {
+          blocked.push(`密钥文件无法解密：${error.message}`)
+        }
+      }
+    }
+  }
+  return { rows, bundles, credentials, blocked, base }
+}
+
+async function applyPlan(ctx, cfg, manifest, plan, options) {
+  const results = []
+  const editor = ctx.get('configEditor')
+  const manager = ctx.get('pluginManager')
+
+  if (manager) {
+    for (const bundle of plan.bundles) {
+      try {
+        if (bundle.kind === 'local' && options.installLocalBundles) {
+          const text = await getText(cfg, await webdavAuth(ctx, cfg), `bundles/${encodeURIComponent(bundle.name)}.json`)
+          if (!text) {
+            results.push(`${bundle.name}：远端没有本地插件包内容`)
+            continue
+          }
+          const archive = JSON.parse(text)
+          const target = join(stateDir(), 'bundles', bundle.name.replace(/[^A-Za-z0-9._-]+/g, '_'))
+          await fs.rm(target, { recursive: true, force: true })
+          for (const file of archive.files ?? []) {
+            const destination = join(target, file.path)
+            if (!resolve(destination).startsWith(resolve(target))) continue
+            await fs.mkdir(join(destination, '..'), { recursive: true })
+            await fs.writeFile(destination, Buffer.from(file.data, 'base64'))
+          }
+          const change = await manager.installBundle(target, { enabled: bundle.enabled })
+          results.push(`${bundle.name}：本地安装 ${change.application}${change.error ? `（${change.error.code}）` : ''}`)
+          continue
+        }
+        if (bundle.kind === 'local') {
+          results.push(`${bundle.name}：跳过（需 installLocalBundles: true）`)
+          continue
+        }
+        const installed = (await manager.listBundles()).find((row) => row.name === bundle.name && row.installed)
+        if (!installed) {
+          const spec = bundle.kind === 'registry' && bundle.version ? `${bundle.name}@${bundle.version}` : bundle.spec
+          const change = await manager.installBundle(spec, { enabled: bundle.enabled })
+          results.push(`${bundle.name}：安装 ${change.application}${change.error ? `（${change.error.code}）` : ''}`)
+        } else if (installed.enabled !== bundle.enabled) {
+          const change = await manager.setBundleEnabled(bundle.name, bundle.enabled)
+          results.push(`${bundle.name}：${bundle.enabled ? '启用' : '禁用'} ${change.application}`)
+        }
+      } catch (error) {
+        results.push(`${bundle.name}：失败 ${error.message}`)
+      }
+    }
+    for (const row of plan.rows) {
+      const target = (manifest.rows ?? {})[row.id]
+      if (!target || target.enabled === undefined) continue
+      try {
+        const plugins = await manager.listPlugins()
+        const localRow = plugins.find((plugin) => plugin.patchId === row.id)
+        if (localRow && localRow.enabled !== target.enabled) {
+          const change = await manager.setPluginEnabled(localRow.entryId, target.enabled)
+          results.push(`配置行 ${row.id}：${target.enabled ? '启用' : '禁用'} ${change.application}`)
+        }
+      } catch (error) {
+        results.push(`配置行 ${row.id} 启停失败：${error.message}`)
+      }
+    }
+  }
+
+  for (const row of plan.rows) {
+    if (row.conflict) {
+      results.push(`配置行 ${row.id}：冲突未应用`)
+      continue
+    }
+    const target = (manifest.rows ?? {})[row.id]
+    if (!target) continue
+    try {
+      const found = editor.configuration().find(({ entry }) => rowId(entry) === row.id)
+      if (!found) {
+        results.push(`配置行 ${row.id}：本地条目不存在`)
+        continue
+      }
+      await editor.edit(found.entry, (_current, inherited) =>
+        mergeConfig(structuredClone(inherited ?? {}), structuredClone(target.override ?? {})),
+      )
+      results.push(`配置行 ${row.id}：已应用`)
+    } catch (error) {
+      results.push(`配置行 ${row.id}：失败 ${error.message}`)
+    }
+  }
+
+  if (plan.credentials.length) {
+    if (!options.confirmSecrets) {
+      results.push(`密钥：${plan.credentials.length} 个未写入（需 confirmSecrets: true）`)
+    } else {
+      const credentials = ctx.get('credentials')
+      const passphrase = await resolvePassphrase(ctx, cfg)
+      const text = await getText(cfg, await webdavAuth(ctx, cfg), `secrets-${manifest.deviceId}.json.enc`)
+      const decrypted = text ? decryptJson(JSON.parse(text), passphrase) : { refs: {} }
+      for (const ref of plan.credentials) {
+        const value = decrypted.refs?.[ref]
+        if (typeof value !== 'string' || !value) continue
+        try {
+          await credentials.set(ref, value)
+          results.push(`密钥 ${ref}：已写入`)
+        } catch (error) {
+          results.push(`密钥 ${ref}：失败 ${error.message}`)
+        }
+      }
+    }
+  }
+
+  const state = await ensureDevice(await readState())
+  const rowsBase = {}
+  for (const [id, remote] of Object.entries(manifest.rows ?? {})) rowsBase[id] = digest(remote.override ?? {})
+  await writeState({
+    ...state,
+    base: { deviceId: manifest.deviceId, createdAt: manifest.createdAt, rows: rowsBase },
+    lastPullAt: new Date().toISOString(),
+    lastPullResults: results,
+  })
+  return results
+}
+
+export function apply(ctx, rawConfig) {
+  const cfg = defaultConfig(rawConfig)
+  // A saved configuration restarts this plugin, so the activation value stays current.
+  const configured = () => cfg
+
+  const tool = (options) =>
+    ctx.tools.register(
+      defineTool({
+        ...options,
+        output: {
+          schema: { type: 'string' },
+          render: (_args, value) => [{ type: 'text', text: value }],
+        },
+      }),
+    )
+
+  tool({
+    name: 'config_sync_status',
+    description:
+      'Report this device\'s sync state: WebDAV settings, local inventory (config rows, bundles, presets), remote snapshots, and the last sync result.',
+    parameters: {
+      verbose: { type: 'boolean', description: 'Include per-row and per-bundle identifiers.' },
+    },
+    async execute(args) {
+      const active = configured()
+      const lines = []
+      const state = await ensureDevice(await readState())
+      lines.push(`设备 ID：${state.deviceId}`)
+      lines.push(`WebDAV：${active.baseUrl || '（未配置）'} → ${active.rootPath}${active.username ? `（用户 ${active.username}）` : '（匿名）'}`)
+      const credentials = ctx.get('credentials')
+      const password = credentials ? await credentials.describe(active.passwordRef).catch(() => null) : null
+      lines.push(`WebDAV 口令：${password?.configured ? `已配置（${password.source}）` : '未配置'}`)
+      let snapshot
+      try {
+        snapshot = await collectSnapshot(ctx, active)
+      } catch (error) {
+        return `读取本地配置失败：${error.message}`
+      }
+      lines.push(`配置行：${Object.keys(snapshot.rows).length} 个（${[...targetRows(ctx, active)].join(', ')}）`)
+      lines.push(`插件 bundle：${snapshot.bundles.length} 个（非官方、已安装）`)
+      lines.push(`Agent 预设：${snapshot.presets.length} 个（由 bundle 声明，随 bundle 同步）`)
+      lines.push(`密钥同步：${active.includeSecrets ? `开启，引用 ${snapshot.refs.join(', ') || '无'}` : '关闭'}`)
+      if (args.verbose) {
+        for (const [id, row] of Object.entries(snapshot.rows)) {
+          lines.push(`  - ${id}：override ${digest(row.override)}，effective ${digest(row.effective)}，${row.enabled ? '启用' : '禁用'}`)
+        }
+        for (const bundle of snapshot.bundles) lines.push(`  - ${bundle.name}@${bundle.version ?? '?'}：${bundle.kind}，${bundle.enabled ? '启用' : '禁用'}`)
+        for (const preset of snapshot.presets) lines.push(`  - 预设 ${preset.id}${preset.name ? `（${preset.name}）` : ''}`)
+      }
+      if (state.lastPullAt) {
+        lines.push(`上次拉取：${state.lastPullAt}（来源 ${state.base?.deviceId ?? '未知'}）`)
+      }
+      if (!active.baseUrl) {
+        lines.push('下一步：调用 config_sync_configure 设置 baseUrl/username，并把口令写入 $DSH_HOME/.credentials.yaml 的 refs。')
+        return lines.join('\n')
+      }
+      try {
+        const auth = await webdavAuth(ctx, active)
+        const names = await listRemote(active, auth)
+        const manifests = names.filter((item) => /^manifest-.*\.json$/.test(item))
+        const secrets = names.filter((item) => /^secrets-.*\.json\.enc$/.test(item))
+        lines.push(`远端快照：${manifests.length} 个（密钥文件 ${secrets.length} 个）`)
+        for (const item of manifests) lines.push(`  - ${item}`)
+      } catch (error) {
+        lines.push(`远端不可达：${error.message}`)
+      }
+      return lines.join('\n')
+    },
+  })
+
+  tool({
+    name: 'config_sync_configure',
+    description:
+      'Update this plugin\'s own sync settings: WebDAV endpoint, credentials reference names, synced config-row ids, and whether keys participate.',
+    parameters: {
+      baseUrl: { type: 'string', description: 'WebDAV base URL, for example https://dav.example.com/dav.' },
+      username: { type: 'string', description: 'WebDAV user name; leave empty for anonymous.' },
+      rootPath: { type: 'string', description: 'Collection under the base URL, default /dsh-config-sync.' },
+      passwordRef: { type: 'string', description: 'Credential reference holding the WebDAV password.' },
+      passphraseRef: { type: 'string', description: 'Credential reference holding the key-encryption passphrase.' },
+      rows: { type: 'array', description: 'Loader patch ids of config rows to sync.', items: { type: 'string' } },
+      secretRefs: { type: 'array', description: 'Extra credential reference names to include when keys are on.', items: { type: 'string' } },
+      includeSecrets: { type: 'boolean', description: 'Master switch for credential synchronisation.' },
+      deviceLabel: { type: 'string', description: 'Human label for this device in remote snapshots.' },
+    },
+    async execute(args) {
+      const editor = ctx.get('configEditor')
+      if (!editor) return '本 profile 没有 configEditor 服务，无法保存设置。'
+      const found = editor.configuration().find(({ entry }) => rowId(entry) === 'dsh-config-sync')
+      if (!found) return '找不到本插件的配置行，无法保存设置。'
+      const patch = {}
+      for (const key of ['baseUrl', 'username', 'deviceLabel']) {
+        if (typeof args[key] === 'string') patch[key] = args[key]
+      }
+      for (const key of ['rootPath', 'passwordRef', 'passphraseRef']) {
+        if (typeof args[key] === 'string' && args[key].length > 0) patch[key] = args[key]
+      }
+      if (Array.isArray(args.rows)) patch.rows = args.rows
+      if (Array.isArray(args.secretRefs)) patch.secretRefs = args.secretRefs
+      if (typeof args.includeSecrets === 'boolean') patch.includeSecrets = args.includeSecrets
+      try {
+        await editor.edit(found.entry, (current) => mergeConfig(structuredClone(current ?? {}), patch))
+      } catch (error) {
+        return `保存失败：${error.message}`
+      }
+      return `已保存：${JSON.stringify(patch)}\n插件会重载配置；密钥与口令请写入 $DSH_HOME/.credentials.yaml 的 refs。`
+    },
+  })
+
+  tool({
+    name: 'config_sync_push',
+    description:
+      'Publish this device\'s snapshot to WebDAV. Builds the snapshot, uploads manifest-<device>.json, and optionally encrypted credentials and local-path bundle archives. dryRun only builds and reports.',
+    parameters: {
+      confirmSecrets: { type: 'boolean', description: 'Required true when includeSecrets is on: confirms this upload includes keys.' },
+      includeLocalBundles: { type: 'array', description: 'Bundle names whose local-path package contents to upload.', items: { type: 'string' } },
+      dryRun: { type: 'boolean', description: 'Build the snapshot and write it under $DSH_HOME/dsh-config-sync without uploading.' },
+    },
+    async execute(args) {
+      const active = configured()
+      const state = await ensureDevice(await readState())
+      const snapshot = await collectSnapshot(ctx, active)
+      const rows = {}
+      for (const [id, row] of Object.entries(snapshot.rows)) {
+        rows[id] = { override: row.override, enabled: row.enabled, inheritedDigest: row.inheritedDigest }
+      }
+      const manifest = {
+        schema: SCHEMA,
+        deviceId: state.deviceId,
+        deviceLabel: active.deviceLabel || `${hostname()} (${process.platform}/${process.arch})`,
+        createdAt: new Date().toISOString(),
+        rows,
+        bundles: snapshot.bundles,
+        presets: snapshot.presets,
+        digests: { rows: digest(rows), bundles: digest(snapshot.bundles) },
+        secrets: false,
+      }
+      const lines = []
+      if (args.dryRun) {
+        await fs.mkdir(stateDir(), { recursive: true })
+        const path = join(stateDir(), 'last-push.json')
+        await fs.writeFile(path, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+        lines.push(`已生成快照（未上传）：${path}`)
+        lines.push(`配置行 ${Object.keys(manifest.rows).length}，bundle ${manifest.bundles.length}，预设 ${manifest.presets.length}`)
+        lines.push(`密钥引用：${snapshot.refs.join(', ') || '无'}`)
+        return lines.join('\n')
+      }
+      if (!active.baseUrl) return '尚未配置 WebDAV 地址：请先调用 config_sync_configure。'
+      if (active.includeSecrets && !args.confirmSecrets) {
+        return '本设备开启了密钥同步，但本次推送未带 confirmSecrets: true，已拒绝上传（不会写入任何文件）。'
+      }
+      try {
+        const auth = await webdavAuth(ctx, active)
+        await ensureRoot(active, auth)
+        if (active.includeSecrets) {
+          const credentials = ctx.get('credentials')
+          const refs = {}
+          for (const ref of snapshot.refs) {
+            const resolved = await credentials.resolve(ref).catch(() => null)
+            if (resolved?.value) refs[ref] = resolved.value
+          }
+          if (Object.keys(refs).length > 0) {
+            const passphrase = await resolvePassphrase(ctx, active)
+            await putJson(active, auth, `secrets-${state.deviceId}.json.enc`, encryptJson({ createdAt: manifest.createdAt, refs }, passphrase))
+            manifest.secrets = true
+            lines.push(`密钥：已加密上传 ${Object.keys(refs).length} 个引用`)
+          } else {
+            lines.push('密钥：没有可用的引用值')
+          }
+        }
+        const localBundles = Array.isArray(args.includeLocalBundles) ? args.includeLocalBundles : []
+        if (localBundles.length > 0) {
+          const dirs = await localBundleDirs()
+          for (const bundleName of localBundles) {
+            const dir = dirs.get(bundleName)
+            if (!dir) {
+              lines.push(`本地插件 ${bundleName}：不是本地路径依赖，已跳过`)
+              continue
+            }
+            const archive = await archiveBundle(dir, active.maxBundleBytes)
+            await putJson(active, auth, `bundles/${encodeURIComponent(bundleName)}.json`, {
+              schema: SCHEMA,
+              name: bundleName,
+              createdAt: manifest.createdAt,
+              files: archive.files,
+            })
+            lines.push(`本地插件 ${bundleName}：已上传 ${archive.files.length} 个文件`)
+          }
+        }
+        await putJson(active, auth, `manifest-${state.deviceId}.json`, manifest)
+        const rowsBase = {}
+        for (const [id, row] of Object.entries(manifest.rows)) rowsBase[id] = digest(row.override)
+        await writeState({ ...state, base: { deviceId: state.deviceId, createdAt: manifest.createdAt, rows: rowsBase }, lastPushAt: manifest.createdAt })
+        lines.unshift(`已上传快照：manifest-${state.deviceId}.json`)
+        lines.push(`配置行 ${manifest.bundles.length} 个 bundle / ${Object.keys(manifest.rows).length} 行`)
+        return lines.join('\n')
+      } catch (error) {
+        return `推送失败：${error.message}`
+      }
+    },
+  })
+
+  tool({
+    name: 'config_sync_pull',
+    description:
+      'Read the newest remote snapshot, report the plan, and apply it when apply is true. Applies config rows and bundle enablement; installs missing registry bundles; keys and local-path bundles need their own explicit flags.',
+    parameters: {
+      fromDevice: { type: 'string', description: 'Remote device id whose manifest to use; newest when omitted.' },
+      apply: { type: 'boolean', description: 'Apply the reported plan. Default false reports only.' },
+      confirmSecrets: { type: 'boolean', description: 'Confirm writing decrypted keys from the remote snapshot.' },
+      installLocalBundles: { type: 'boolean', description: 'Install local-path bundles from uploaded archives.' },
+    },
+    async execute(args) {
+      const active = configured()
+      if (!active.baseUrl) return '尚未配置 WebDAV 地址：请先调用 config_sync_configure。'
+      try {
+        const auth = await webdavAuth(ctx, active)
+        const names = await listRemote(active, auth)
+        const manifests = names.filter((item) => /^manifest-.*\.json$/.test(item))
+        if (manifests.length === 0) return '远端还没有任何快照。'
+        const candidates = []
+        for (const name of manifests) {
+          const text = await getText(active, auth, name)
+          if (!text) continue
+          try {
+            candidates.push(JSON.parse(text))
+          } catch {
+            // An unreadable manifest stays out of the candidate set.
+          }
+        }
+        if (candidates.length === 0) return '远端快照都无法解析。'
+        candidates.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+        const own = await ensureDevice(await readState())
+        const manifest = args.fromDevice
+          ? candidates.find((item) => item.deviceId === args.fromDevice)
+          : candidates.find((item) => item.deviceId !== own.deviceId) ?? candidates[0]
+        if (!manifest) return `远端没有设备 ${args.fromDevice} 的快照。`
+        if (manifest.schema !== SCHEMA) return `远端快照版本 ${manifest.schema} 与本插件 ${SCHEMA} 不一致。`
+        const plan = await buildPlan(ctx, active, manifest)
+        const report = renderPlan(manifest, plan)
+        if (!args.apply) {
+          return `${report}\n\n这是预览。确认后再次调用并传 apply: true${plan.credentials.length ? '（密钥还需 confirmSecrets: true）' : ''}。`
+        }
+        const results = await applyPlan(ctx, active, manifest, plan, {
+          confirmSecrets: args.confirmSecrets === true,
+          installLocalBundles: args.installLocalBundles === true,
+        })
+        return `${report}\n\n应用结果：\n${results.length ? results.map((line) => `  - ${line}`).join('\n') : '  - 无变更'}`
+      } catch (error) {
+        return `拉取失败：${error.message}`
+      }
+    },
+  })
+}

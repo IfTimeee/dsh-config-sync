@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Config sync over WebDAV",
+    "description": "Manually push and pull profile configuration between DSH devices over WebDAV: model providers, agent presets and their bundles, plugin inventory, and optionally API keys behind a second confirmation."
+  }
+}

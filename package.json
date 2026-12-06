@@ -1,0 +1,25 @@
+{
+  "name": "@local/dsh-config-sync",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Manual WebDAV sync of DSH profile configuration (model providers, presets and plugin inventory, optional keys) between devices.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "docs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
