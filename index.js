@@ -685,6 +685,15 @@ export function apply(ctx, rawConfig) {
       lines.push(`Agent 预设：${snapshot.presets.length} 个（由 bundle 声明，随 bundle 同步）`)
       lines.push(`密钥同步：${active.includeSecrets ? `开启，引用 ${snapshot.refs.join(', ') || '无'}` : '关闭'}`)
       if (args.verbose) {
+        try {
+          const settings = ctx.get('settings')
+          if (settings) {
+            const descriptors = settings.describe()
+            lines.push(`settings 命名空间：${descriptors.map((row) => row.ns).join(', ') || '（空）'}`)
+          }
+        } catch (error) {
+          lines.push(`settings.describe 失败：${error.message}`)
+        }
         for (const [id, row] of Object.entries(snapshot.rows)) {
           lines.push(`  - ${id}：override ${digest(row.override)}，effective ${digest(row.effective)}，${row.enabled ? '启用' : '禁用'}`)
         }

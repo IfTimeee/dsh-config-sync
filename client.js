@@ -126,9 +126,14 @@ window.__ModuleLoader__.load({
     }
 
     async function describeOwn(service) {
+      // The settings controller answers `{ writable, hasDocument, namespaces }`.
       const response = unwrap(await service.describe(), 'settings.describe')
-      const descriptors = Array.isArray(response) ? response : []
-      return descriptors.find((item) => item.ns === NS)
+      const namespaces = Array.isArray(response)
+        ? response
+        : Array.isArray(response?.namespaces)
+          ? response.namespaces
+          : []
+      return namespaces.find((item) => item.ns === NS)
     }
 
     const styles = {
