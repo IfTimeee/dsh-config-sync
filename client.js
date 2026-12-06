@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
     // Must move together with the Host half: a browser refresh reloads this
     // file while the Host code keeps running until dsh restarts, and the two
     // versions can disagree about what the bridge answers.
-    const CLIENT_VERSION = '0.4.0'
+    const CLIENT_VERSION = '0.4.1'
 
     const DICT = {
       zh: {
@@ -65,6 +65,7 @@ window.__ModuleLoader__.load({
         localGroup: '本机（推送方向）',
         remoteGroup: '远端快照里的本地插件（应用方向）',
         remoteEmpty: '远端没有已上传的本地插件包。',
+        remotePreviewFirst: '先点「预览远端」，这里才会列出这次可以安装的本地插件。',
         remoteInstallable: '应用时可安装',
         remoteNoArchive: '缺归档',
         remoteFrom: '来自',
@@ -133,6 +134,7 @@ window.__ModuleLoader__.load({
         localGroup: 'This device (push direction)',
         remoteGroup: 'Local-path plugins in the remote snapshot (apply direction)',
         remoteEmpty: 'The remote has no uploaded local plugin archives.',
+        remotePreviewFirst: 'Preview the remote first; the installable local plugins are listed after that.',
         remoteInstallable: 'installable on apply',
         remoteNoArchive: 'archive missing',
         remoteFrom: 'from',
@@ -542,7 +544,12 @@ window.__ModuleLoader__.load({
 
           const runPreview = async () => {
             const ok = await act('pull')
-            if (ok) setPreviewAt(Date.now())
+            if (ok) {
+              setPreviewAt(Date.now())
+              // The apply-direction list is only meaningful for the snapshot
+              // the preview just read, so re-read it now.
+              void loadInventory()
+            }
           }
 
           const toggleLocal = (name) => () =>
@@ -815,9 +822,11 @@ window.__ModuleLoader__.load({
                           ),
                         ),
                     h('div', { style: styles.group }, t('remoteGroup')),
-                    remoteLocal.length === 0
-                      ? h('div', { style: styles.note }, t('remoteEmpty'))
-                      : h(
+                    previewAt === null
+                      ? h('div', { style: styles.note }, t('remotePreviewFirst'))
+                      : remoteLocal.length === 0
+                        ? h('div', { style: styles.note }, t('remoteEmpty'))
+                        : h(
                           'div',
                           { style: styles.list },
                           remoteLocal.map((item) =>

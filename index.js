@@ -9,7 +9,7 @@ export const name = 'dsh-config-sync'
 export const inject = ['tools']
 
 const SCHEMA = 1
-const VERSION = '0.4.0'
+const VERSION = '0.4.1'
 const USER_AGENT = `dsh-config-sync/${VERSION}`
 const OPEN_UI_TIMER_MS = 800
 const DEFAULT_ROWS = ['llm-pi-ai', 'dsh-llm-openai-completions', 'agent-preset-registry']
@@ -1050,14 +1050,7 @@ export function apply(ctx, rawConfig) {
         if (manifest.schema !== SCHEMA) return `远端快照版本 ${manifest.schema} 与本插件 ${SCHEMA} 不一致。`
         const plan = await buildPlan(ctx, active, manifest)
         const report = renderPlan(manifest, plan)
-        const localPending = plan.bundles.filter((item) => item.kind === 'local')
-        if (!args.apply) {
-          const extras = [
-            plan.credentials.length ? '密钥还需 confirmSecrets: true' : '',
-            localPending.length ? `本地插件还需 installLocalBundles: true（或 localBundles: [${localPending.map((item) => `"${item.name}"`).join(', ')}] 只装其中几个）` : '',
-          ].filter(Boolean)
-          return `${report}\n\n这是预览。确认后再次调用并传 apply: true${extras.length > 0 ? `（${extras.join('；')}）` : ''}。`
-        }
+        if (!args.apply) return report
         const results = await applyPlan(ctx, active, manifest, plan, {
           confirmSecrets: args.confirmSecrets === true,
           installLocalBundles: args.installLocalBundles === true,
