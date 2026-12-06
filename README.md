@@ -31,6 +31,16 @@ config_sync_configure({ baseUrl: "https://dav.example.com/dav", username: "you" 
 
 3. `config_sync_status` 确认口令、远端和本地清单都被读到。
 
+## 安装
+
+从 GitHub 取一份，然后在 **Plugins → Add plugin** 里选该目录（或让 agent 用 `plugin_manager install_bundle` 传绝对路径）：
+
+```sh
+git clone https://github.com/IfTimeee/dsh-config-sync.git
+```
+
+也可以 `pnpm pack` 打出 `local-dsh-config-sync-0.1.0.tgz` 再安装（适合拷到没有 git 的设备）。装好后配置行 `dsh-config-sync` 会自动出现，4 个 `config_sync_*` 工具即可调用。
+
 ## 装到其他设备
 
 同步插件自己不能同步自己（先有鸡还是先有蛋），所以每台设备先手动装一次：
