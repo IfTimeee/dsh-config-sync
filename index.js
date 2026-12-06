@@ -943,12 +943,10 @@ export function apply(ctx, rawConfig) {
   if (webServer) {
     bridgeToken = randomBytes(16).toString('hex')
     ctx.effect(() =>
-      webServer.tapIndex((html) =>
-        html.replace(
-          '</head>',
-          `<script>window.__DSH_CONFIG_SYNC__=${JSON.stringify({ token: bridgeToken })}</script></head>`,
-        ),
-      ),
+      webServer.tapIndex((html) => {
+        const tag = `<script>window.__DSH_CONFIG_SYNC__=${JSON.stringify({ token: bridgeToken })}</script>`
+        return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `${tag}</head>`) : `${tag}${html}`
+      }),
     )
     ctx.effect(() =>
       webServer.register({
