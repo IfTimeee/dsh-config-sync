@@ -4,6 +4,22 @@
   "private": true,
   "type": "module",
   "description": "Manual WebDAV sync of DSH profile configuration (model providers, presets and plugin inventory, optional keys) between devices.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IfTimeee/dsh-config-sync.git"
+  },
+  "homepage": "https://github.com/IfTimeee/dsh-config-sync#readme",
+  "bugs": {
+    "url": "https://github.com/IfTimeee/dsh-config-sync/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "webdav",
+    "config-sync",
+    "plugin"
+  ],
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",
@@ -15,6 +31,7 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
+    "LICENSE",
     "docs"
   ],
   "dsh": {

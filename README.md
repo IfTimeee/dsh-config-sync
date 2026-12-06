@@ -65,6 +65,21 @@ git clone https://github.com/IfTimeee/dsh-config-sync.git
 - 远端密钥文件用同步口令派生（scrypt + AES-256-GCM）加密；明文不会离开本机。
 - WebDAV 口令与同步口令只从 `credentials` 读取，不写进配置行。
 
+## 安装报错
+
+**`Command failed with ENOENT: spawn pnpm ENOENT`** —— 不是仓库的问题，是执行安装的那个进程环境里找不到 `pnpm`。
+
+DSH Desktop 自带 pnpm 运行时（本机实测 11.28.5，位于 `$DSH_HOME/dsh-runtimes/.../pnpm`），安装插件时用它，不依赖 PATH；而 npm 安装的 `dsh` CLI、DSH 的终端面板、以及服务器/安卓设备可能没有。本机 PATH 上的 pnpm 是 11.21.0，与自带运行时不是同一个。
+
+按环境选一种：
+
+- **DSH Desktop**：Plugins → Add plugin，选本地目录或填仓库地址。
+- **命令行（PATH 有 pnpm）**：先 `git clone`，再 `dsh plugin --profile <profile> add <本地目录绝对路径>`。
+- **命令行（PATH 没有 pnpm）**：用绝对路径调 pnpm，或先把 node 的全局 bin 目录加进 PATH；也可以直接用 Desktop 的 GUI。
+- **服务器 / 安卓**：先 `pnpm --version` 确认那台有 pnpm；没有就先装 Node 22 + pnpm，或把 `pnpm pack` 出的 tgz 拷过去用 GUI 安装。
+
+`https://github.com/IfTimeee/dsh-config-sync` 和 `git+https://github.com/IfTimeee/dsh-config-sync.git` 都能作为安装 spec；后者更明确，便于以后按 commit 更新。
+
 ## 已知边界
 
 - 不自动升降级已安装 bundle 的版本，只报告差异。
