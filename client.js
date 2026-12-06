@@ -450,7 +450,13 @@ window.__ModuleLoader__.load({
 
           const startPush = () => setPending('push')
 
-          const startApply = () => setPending('apply')
+          const startApply = () => {
+            // The pull cannot install these without the flag, and the archive
+            // existing remotely is what the operator asked for by pushing it:
+            // tick it for them, inside a panel that still names every package.
+            setInstallLocal(installable.length > 0)
+            setPending('apply')
+          }
 
           const toggleLocal = (name) => () =>
             setSelected((current) => ({ ...current, [name]: current[name] !== true }))

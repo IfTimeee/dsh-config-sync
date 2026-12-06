@@ -9,7 +9,7 @@ export const name = 'dsh-config-sync'
 export const inject = ['tools']
 
 const SCHEMA = 1
-const USER_AGENT = 'dsh-config-sync/0.3.0'
+const USER_AGENT = 'dsh-config-sync/0.3.1'
 const OPEN_UI_TIMER_MS = 800
 const DEFAULT_ROWS = ['llm-pi-ai', 'dsh-llm-openai-completions', 'agent-preset-registry']
 const SKIP_DIRS = new Set(['node_modules', '.git', '.pnpm', 'dist-cache'])
@@ -606,8 +606,12 @@ async function buildPlan(ctx, cfg, manifest) {
     for (const remote of manifest.bundles ?? []) {
       const local = installed.get(remote.name)
       if (!local) {
-        if (remote.kind === 'local') bundles.push({ ...remote, note: '本地缺少该本地路径插件，需要安装包内容（installLocalBundles）' })
-        else bundles.push({ ...remote, note: `本地未安装，将按 ${remote.spec} 安装` })
+        if (remote.kind === 'local') {
+          bundles.push({
+            ...remote,
+            note: '本地缺少该本地路径插件：应用时勾选「同时从远端安装本地插件内容」才会安装（工具调用传 installLocalBundles: true）',
+          })
+        } else bundles.push({ ...remote, note: `本地未安装，将按 ${remote.spec} 安装` })
         continue
       }
       if (local.version && remote.version && local.version !== remote.version) {
@@ -673,7 +677,7 @@ async function applyPlan(ctx, cfg, manifest, plan, options) {
           continue
         }
         if (bundle.kind === 'local') {
-          results.push(`${bundle.name}：跳过（需 installLocalBundles: true）`)
+          results.push(`${bundle.name}：跳过（本次没有要求安装本地插件内容：界面上勾选「同时从远端安装本地插件内容」，工具调用则传 installLocalBundles: true）`)
           continue
         }
         const installed = (await manager.listBundles()).find((row) => row.name === bundle.name && row.installed)
