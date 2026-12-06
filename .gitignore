@@ -3,4 +3,17 @@ node_modules/
 .DS_Store
 Thumbs.db
 *.log
+
+# Local runtime state and secrets must never reach the repository: a snapshot
+# names this device and its configuration, and credentials stay out entirely.
 last-push.json
+state.json
+.credentials*
+*.secret
+*.pem
+
+# A real WebDAV target is configured in the profile patch, not here; keep any
+# local override out of version control as well.
+cordis.patch.local.yml
+.env
+.env.*
